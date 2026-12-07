@@ -1,4 +1,4 @@
-import { h, icon } from './lib.js';
+import { h, icon, modal } from './lib.js';
 import { openChannel, store } from './store.js';
 
 const THEME = {
@@ -167,9 +167,31 @@ export function keybar(tv) {
     ['Esc', '\x1b'], ['Tab', '\t'], ['⇧Tab', '\x1b[Z'], ['↑', '\x1b[A'], ['↓', '\x1b[B'], ['←', '\x1b[D'], ['→', '\x1b[C'],
     ['^C', '\x03'], ['^D', '\x04'], ['^R', '\x12'], ['⏎', '\r'], ['newline', '\x1b\r'], ['/', '/'],
   ];
-  return h('div.keybar', keys.map(([label, seq]) => h('button', {
+  const paste = h('button', { type: 'button', onclick: () => pasteDialog(tv) }, 'Paste');
+  return h('div.keybar', paste, keys.map(([label, seq]) => h('button', {
     type: 'button',
     onmousedown: (e) => e.preventDefault(),
     onclick: () => tv.send(seq),
   }, label)));
+}
+
+// Phones can't paste into xterm's hidden textarea, and the clipboard API needs
+// HTTPS. A regular textarea accepts a long-press paste everywhere.
+export function pasteDialog(tv) {
+  const ta = h('textarea.input', { rows: 4, placeholder: 'Long-press here and paste', autocapitalize: 'off', autocorrect: 'off', spellcheck: false });
+  modal({
+    title: 'Paste into terminal',
+    body: h('div', ta, h('label.check', { style: { marginTop: '10px' } }, h('input', { type: 'checkbox', id: 'paste-enter' }), h('span', 'Press Enter after pasting'))),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Paste', kind: 'primary',
+        run: async () => {
+          if (!ta.value) return false;
+          tv.send(`\x1b[200~${ta.value}\x1b[201~`);
+          if (document.getElementById('paste-enter')?.checked) setTimeout(() => tv.send('\r'), 150);
+        },
+      },
+    ],
+  });
 }

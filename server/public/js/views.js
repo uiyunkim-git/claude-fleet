@@ -619,3 +619,75 @@ export function settings() {
 export function notFound() {
   return { el: page(empty('grid', 'Page not found', 'That address doesn\'t match anything here.', h('a.btn', { href: '#/' }, 'Go to overview'))) };
 }
+
+// ---------- Claude sign-in (no terminal needed; works on phones) ----------
+
+export function loginView(nodeId) {
+  const n0 = store.node(nodeId);
+  const body = h('div.card-body');
+  const el = h('div.page', h('div.page-narrow',
+    h('div.page-head', h('div.grow',
+      h('div.crumbs', h('a', { href: `#/n/${nodeId}` }, n0?.name || 'Node'), ' / '),
+      h('h1', 'Sign in to Claude'),
+      h('p', 'Sign in once with your Claude subscription; every session on this node shares the login.'))),
+    h('div.card', body),
+    h('p.faint.small', { style: { marginTop: '14px' } }, 'Prefer the raw CLI? ', h('a', { href: `#/n/${nodeId}/login-term` }, 'Use a terminal instead'), '.')));
+
+  let url = null;
+  let disposed = false;
+  const codeIn = h('input.input.mono', {
+    placeholder: 'Paste the code here', autocomplete: 'one-time-code', autocapitalize: 'off', autocorrect: 'off', spellcheck: false, inputmode: 'text',
+  });
+  const err = h('div.small', { style: { color: 'var(--err)', minHeight: '18px', marginTop: '8px' } });
+
+  const start = async () => {
+    url = null;
+    err.textContent = '';
+    codeIn.value = '';
+    mount(body, h('div.row', h('span.spinner'), h('span.muted', 'Starting a new sign-in…')));
+    try {
+      url = (await rpc(nodeId, 'claude.login.start')).url;
+      if (!disposed) render();
+    } catch (e) {
+      mount(body, h('div.stack', h('p', { style: { color: 'var(--err)', margin: 0 } }, e.message), h('div', h('button.btn', { onclick: start }, icon('refresh'), 'Try again'))));
+    }
+  };
+
+  const submit = async (btn) => {
+    err.textContent = '';
+    if (!codeIn.value.trim()) { err.textContent = 'Paste the code shown after you approve on claude.ai.'; codeIn.focus(); return; }
+    try {
+      const r = await busy(btn, () => rpc(nodeId, 'claude.login.submit', { code: codeIn.value }));
+      mount(body, h('div.stack',
+        h('div.row', h('span.dot.ok'), h('b', `Signed in${r.email ? ` as ${r.email}` : ''}`)),
+        h('p.muted', { style: { margin: 0 } }, 'Sessions on this node can use Claude now. Restart any session that was started before signing in.'),
+        h('div', h('a.btn.primary', { href: `#/n/${nodeId}` }, 'Back to node'))));
+    } catch (e) {
+      err.replaceChildren(e.message, ' ', h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); start(); } }, 'Start a new sign-in'));
+    }
+  };
+
+  const render = () => {
+    const copyBtn = h('button.btn', { type: 'button', onclick: () => copyText(url, copyBtn) }, icon('copy'), 'Copy link');
+    const submitBtn = h('button.btn.primary', { type: 'submit' }, 'Sign in');
+    mount(body, h('div.steps',
+      h('div.step', h('div',
+        h('h2', 'Open the sign-in page'),
+        h('p.muted', 'Approve access on claude.ai. It then shows a code.'),
+        h('div.btn-row', { style: { marginTop: '10px' } },
+          h('a.btn.primary', { href: url, target: '_blank', rel: 'noopener' }, icon('external'), 'Open sign-in page'),
+          copyBtn))),
+      h('div.step', h('div',
+        h('h2', 'Paste the code'),
+        h('p.muted', 'Copy the code from claude.ai and paste it here. Each sign-in attempt has its own code.'),
+        h('form', { style: { marginTop: '10px' }, onsubmit: (e) => { e.preventDefault(); submit(submitBtn); } },
+          h('div.row', codeIn, submitBtn), err))),
+      h('div.step', h('div',
+        h('h2', 'Code not accepted?'),
+        h('p.muted', 'Codes from an earlier attempt don\'t work. Start over to get a fresh link.'),
+        h('div', { style: { marginTop: '8px' } }, h('button.btn.sm', { type: 'button', onclick: start }, icon('refresh'), 'Start over'))))));
+  };
+
+  start();
+  return { el, dispose: () => { disposed = true; } };
+}

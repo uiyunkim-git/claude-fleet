@@ -169,12 +169,12 @@ api.delete('/nodes/:id', wrap((req, res) => {
 const RPC_ALLOWED = new Set([
   'session.create', 'session.start', 'session.stop', 'session.restart', 'session.remove',
   'session.send', 'session.capture', 'session.update',
-  'workspace.list', 'claude.status', 'claude.logout', 'node.refresh', 'claude.update',
+  'workspace.list', 'claude.status', 'claude.logout', 'node.refresh', 'claude.update', 'claude.login.start', 'claude.login.submit',
 ]);
 api.post('/nodes/:id/rpc', wrap(async (req, res) => {
   const { method, params } = req.body || {};
   if (!RPC_ALLOWED.has(method)) throw Object.assign(new Error('method not allowed'), { status: 400 });
-  const timeout = method === 'session.create' || method === 'claude.update' ? 300_000 : 30_000;
+  const timeout = method === 'session.create' || method === 'claude.update' ? 300_000 : method.startsWith('claude.login') ? 60_000 : 30_000;
   const result = await hub.rpc(req.params.id, method, params || {}, timeout);
   res.json({ ok: true, result });
 }));

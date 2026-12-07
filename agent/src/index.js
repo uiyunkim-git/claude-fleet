@@ -222,7 +222,56 @@ const handlers = {
     return 'updated';
   },
   'node.refresh': () => refreshInfo(),
+  'claude.login.start': () => loginStart(),
+  'claude.login.submit': (p) => loginSubmit(String(p.code || '')),
 };
+
+// ---------- Claude sign-in without a terminal (works on phones) ----------
+// `claude auth login` prints an OAuth URL and waits for the code. Every attempt
+// has its own code, so a failed or stale code means starting a new attempt.
+const LOGIN = '_login';
+const capLogin = async () => {
+  const r = await run('tmux', [...TMUX, 'capture-pane', '-p', '-J', '-t', `=${LOGIN}:`, '-S', '-200'], { allowFail: true });
+  return r.code === 0 ? r.stdout : null;
+};
+
+async function loginStart() {
+  await run('tmux', [...TMUX, 'kill-session', '-t', `=${LOGIN}`], { allowFail: true });
+  await run('tmux', [...TMUX, 'new-session', '-d', '-s', LOGIN, '-c', HOME, '-x', '500', '-y', '50',
+    'bash', '-lc', 'claude auth login --claudeai; echo "[fleet-login-exit:$?]"; sleep 1800']);
+  for (let i = 0; i < 40; i++) {
+    await sleep(500);
+    const out = await capLogin();
+    const m = out && out.match(/https:\/\/\S+oauth\/authorize\S*/);
+    if (m) return { url: m[0] };
+    if (out && /fleet-login-exit:/.test(out)) throw new Error(out.trim().split('\n').slice(-3).join(' '));
+  }
+  throw new Error('claude auth login did not print a sign-in link');
+}
+
+async function loginSubmit(code) {
+  code = code.trim();
+  if (!code) throw new Error('Paste the code from the sign-in page');
+  const before = await capLogin();
+  if (!before || /fleet-login-exit:/.test(before) || !/Paste code here/i.test(before)) {
+    throw Object.assign(new Error('This sign-in attempt has ended. Start a new one and use the new link.'), { restart: true });
+  }
+  await run('tmux', [...TMUX, 'send-keys', '-t', `=${LOGIN}:`, '-l', code]);
+  await sleep(200);
+  await run('tmux', [...TMUX, 'send-keys', '-t', `=${LOGIN}:`, 'Enter']);
+  for (let i = 0; i < 60; i++) {
+    await sleep(500);
+    const out = (await capLogin()) || '';
+    const tail = out.slice(before.length > 50 ? out.indexOf('Paste code here') : 0);
+    if (/fleet-login-exit:0/.test(tail)) {
+      const info = await refreshInfo();
+      return { loggedIn: true, email: info.claude.email };
+    }
+    const fail = /Couldn't log in[^\n]*/.exec(tail) || (/fleet-login-exit:[1-9]/.test(tail) && /\n([^\n]+)\n[^\n]*fleet-login-exit/.exec(tail));
+    if (fail) throw new Error((fail[1] || fail[0]).replace(/^Couldn't log in:\s*/, '').trim());
+  }
+  throw new Error('Timed out waiting for Claude to accept the code');
+}
 
 async function refreshInfo() {
   const info = await hostInfo();
