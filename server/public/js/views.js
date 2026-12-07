@@ -3,7 +3,7 @@ import { store } from './store.js';
 import { TerminalView, keybar } from './terminal.js';
 
 const page = (...c) => h('div.page', ...c);
-const pageHead = (title, sub, ...actions) => h('div.page-head', h('div.grow', h('h1', title), sub && h('p', sub)), actions.length && h('div.btn-row', actions));
+const pageHead = (title, sub, ...actions) => h('div.page-head', h('div.grow', h('h1', title), sub && h('p', sub)), actions.length > 0 && h('div.btn-row', actions));
 const sessionHref = (n, s) => `#/s/${n.id}/${encodeURIComponent(s.name)}`;
 const empty = (ico, title, text, action) => h('div.empty', h('div.ico', icon(ico, 20)), h('h2', title), h('p', text), action);
 const loading = () => h('div.card-body', h('div.skeleton', { style: { width: '60%' } }), h('div.skeleton', { style: { width: '40%', marginTop: '10px' } }));
@@ -291,6 +291,7 @@ export function sessionView(nodeId, name) {
     if (!v.trim() || !tv) return;
     tv.send(`\x1b[200~${v}\x1b[201~`);
     setTimeout(() => tv.send('\r'), 120);
+    if (/^\/\S+$/.test(v.trim())) setTimeout(() => tv.send('\r'), 520); // accept autocomplete, then run
     msgInput.value = '';
     msgInput.style.height = '';
   };

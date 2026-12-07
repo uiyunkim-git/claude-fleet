@@ -272,7 +272,10 @@ ok "Config written to $BASE"
 cd "$BASE"
 if [ "$BUILD" = 0 ]; then
   say "Pulling $IMAGE (first pull is a few GB)"
-  if ! docker pull "$IMAGE"; then warn "pull failed; building from source instead"; BUILD=1; fi
+  if ! docker pull "$IMAGE"; then
+    if docker image inspect "$IMAGE" >/dev/null 2>&1; then warn "pull failed; using the local copy of $IMAGE"
+    else warn "pull failed; building from source instead"; BUILD=1; fi
+  fi
 fi
 if [ "$BUILD" = 1 ]; then
   say "Building the agent image from github.com/$REPO@$BRANCH"

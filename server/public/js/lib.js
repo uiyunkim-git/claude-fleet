@@ -4,7 +4,7 @@ export function h(tag, props, ...children) {
   const [name, ...classes] = tag.split('.');
   const el = document.createElement(name || 'div');
   if (classes.length) el.className = classes.join(' ');
-  if (props && (typeof props !== 'object' || props instanceof Node || Array.isArray(props))) {
+  if (props !== null && props !== undefined && (typeof props !== 'object' || props instanceof Node || Array.isArray(props))) {
     children.unshift(props);
     props = null;
   }
@@ -165,7 +165,7 @@ export function modal({ title, text, body, actions = [], onClose, wide }) {
   const m = h('div.modal', { role: 'dialog', 'aria-modal': 'true', style: wide ? { width: 'min(760px, 100%)' } : null },
     h('div.modal-head', h('h1', title), text && h('p', text)),
     body && h('div.modal-body', body),
-    actions.length && h('div.modal-foot', actions.map((a) => {
+    actions.length > 0 && h('div.modal-foot', actions.map((a) => {
       const b = h('button.btn', { class: a.kind || '', type: a.submit ? 'submit' : 'button' }, a.label);
       b.addEventListener('click', async () => {
         if (!a.run) return close(a.value);

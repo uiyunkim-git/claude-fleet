@@ -196,6 +196,11 @@ export class Sessions {
     if (enter) {
       await new Promise((r) => setTimeout(r, 300));
       await this.tmux(['send-keys', '-t', `=${name}:`, 'Enter']);
+      // For /commands the first Enter only accepts the autocomplete suggestion.
+      if (/^\/\S+$/.test(text.trim())) {
+        await new Promise((r) => setTimeout(r, 400));
+        await this.tmux(['send-keys', '-t', `=${name}:`, 'Enter']);
+      }
     }
     return true;
   }
@@ -238,7 +243,10 @@ export class Sessions {
       try {
         const j = readJson(file, {});
         let changed = false;
-        if (!j.hasCompletedOnboarding) { j.hasCompletedOnboarding = true; changed = true; }
+        // Startup dialogs that would block an unattended session.
+        for (const k of ['hasCompletedOnboarding', 'hasSeenAutoDefaultNudge']) {
+          if (!j[k]) { j[k] = true; changed = true; }
+        }
         j.projects = j.projects || {};
         const p = (j.projects[dir] = j.projects[dir] || {});
         if (!p.hasTrustDialogAccepted) { p.hasTrustDialogAccepted = true; changed = true; }
