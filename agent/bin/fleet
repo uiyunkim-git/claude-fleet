@@ -1,0 +1,60 @@
+#!/usr/bin/env node
+// fleet: talk to other Claude sessions in the fleet (via the local agent).
+const http = require('node:http');
+const path = require('node:path');
+const SOCK = path.join(process.env.HOME || '/home/dev', '.fleet', 'agent.sock');
+const me = process.env.FLEET_SESSION || null;
+
+function call(route, body) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: SOCK, path: route, method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
+      let d = '';
+      res.on('data', (c) => (d += c));
+      res.on('end', () => {
+        let j; try { j = JSON.parse(d); } catch { j = { error: d }; }
+        res.statusCode === 200 ? resolve(j) : reject(new Error(j.error || `HTTP ${res.statusCode}`));
+      });
+    });
+    req.on('error', (e) => reject(new Error(`agent not reachable (${e.code || e.message})`)));
+    req.end(JSON.stringify(body || {}));
+  });
+}
+
+const readStdin = () => new Promise((r) => { let d = ''; process.stdin.on('data', (c) => (d += c)); process.stdin.on('end', () => r(d)); });
+
+const usage = `usage:
+  fleet ls                              list nodes and sessions
+  fleet send <node>/<session> <text>    send a message into another session's prompt
+  fleet send <session> <text>           ... on this node
+  fleet send <target> -                 read the message from stdin
+  fleet whoami                          print this session's address`;
+
+(async () => {
+  const [cmd, ...rest] = process.argv.slice(2);
+  try {
+    if (cmd === 'ls' || cmd === 'list') {
+      const nodes = await call('/ls');
+      for (const n of nodes) {
+        console.log(`${n.node}  ${n.online ? 'online' : 'offline'}${n.gpus.length ? `  [${n.gpus.join(', ')}]` : ''}`);
+        for (const s of n.sessions) console.log(`  ${n.node}/${s.name}  ${s.state}  /workspace/${s.folder}`);
+        if (!n.sessions.length) console.log('  (no sessions)');
+      }
+    } else if (cmd === 'send') {
+      const to = rest.shift();
+      let body = rest.join(' ');
+      if (!to || !body) { console.error(usage); process.exit(2); }
+      if (body === '-') body = await readStdin();
+      const r = await call('/send', { to, body, from: me || 'shell' });
+      console.log(`delivered to ${r.to_addr}`);
+    } else if (cmd === 'whoami') {
+      const r = await call('/whoami', { session: me });
+      console.log(`${r.node}/${r.session || '(not in a fleet session)'}`);
+    } else {
+      console.log(usage);
+      process.exit(cmd ? 2 : 0);
+    }
+  } catch (e) {
+    console.error(`fleet: ${e.message}`);
+    process.exit(1);
+  }
+})();

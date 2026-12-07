@@ -1,0 +1,620 @@
+import { h, mount, icon, api, rpc, toast, busy, modal, confirmDialog, popupMenu, copyText, bytes, ago, duration, pct, clock, datetime, meter, stateBadge, stateDot } from './lib.js';
+import { store } from './store.js';
+import { TerminalView, keybar } from './terminal.js';
+
+const page = (...c) => h('div.page', ...c);
+const pageHead = (title, sub, ...actions) => h('div.page-head', h('div.grow', h('h1', title), sub && h('p', sub)), actions.length && h('div.btn-row', actions));
+const sessionHref = (n, s) => `#/s/${n.id}/${encodeURIComponent(s.name)}`;
+const empty = (ico, title, text, action) => h('div.empty', h('div.ico', icon(ico, 20)), h('h2', title), h('p', text), action);
+const loading = () => h('div.card-body', h('div.skeleton', { style: { width: '60%' } }), h('div.skeleton', { style: { width: '40%', marginTop: '10px' } }));
+
+// ---------- shared pieces ----------
+
+function nodeMeters(n) {
+  const m = n.metrics;
+  if (!n.online) return h('div.faint.small', `Offline · last seen ${ago(n.lastSeen)}`);
+  if (!m) return h('div.faint.small', 'Waiting for metrics…');
+  return h('div',
+    meter('CPU', m.cpu ?? 0, 100, `${(m.cpu ?? 0).toFixed(0)}% · ${n.info?.cpus ?? '?'} cores`),
+    meter('Memory', m.mem.used, m.mem.total, `${bytes(m.mem.used, 0)} / ${bytes(m.mem.total, 0)}`),
+    m.disk && meter('Disk', m.disk.used, m.disk.total, `${pct(m.disk.used, m.disk.total)}% of ${bytes(m.disk.total, 0)}`),
+    (m.gpus || []).map((g) => [
+      meter(`GPU ${g.index}`, g.util ?? 0, 100, `${g.util ?? 0}% · ${g.temp ?? '–'}°C`),
+      meter('VRAM', g.memUsed, g.memTotal, `${bytes(g.memUsed, 1)} / ${bytes(g.memTotal, 0)}`),
+    ]));
+}
+
+function claudeBadge(n) {
+  const c = n.info?.claude;
+  if (!c) return null;
+  return c.loggedIn
+    ? h('span.badge.ok', { title: c.email || '' }, 'Claude signed in')
+    : h('span.badge.warn', 'Claude not signed in');
+}
+
+async function sessionAction(n, s, action) {
+  if (action === 'remove') {
+    const ok = await confirmDialog({
+      title: `Remove session ${s.name}?`,
+      text: `The tmux session is stopped and removed from the fleet. The folder /workspace/${s.folder} and its Claude conversation history stay on ${n.name}, so you can recreate the session later and it will continue where it left off.`,
+      confirm: 'Remove session', danger: true,
+    });
+    if (!ok) return;
+  }
+  if (action === 'stop') {
+    const ok = await confirmDialog({ title: `Stop ${s.name}?`, text: 'Claude is stopped mid-turn if it is working. The conversation is saved and resumes on the next start.', confirm: 'Stop', danger: true });
+    if (!ok) return;
+  }
+  try {
+    await rpc(n.id, `session.${action}`, { name: s.name });
+    toast({ start: 'Session started', stop: 'Session stopped', restart: 'Session restarted', remove: 'Session removed' }[action]);
+    if (action === 'remove' && location.hash.startsWith(`#/s/${n.id}/`)) location.hash = `#/n/${n.id}`;
+  } catch (e) { toast(e.message, 'err', 6000); }
+}
+
+function sessionMenu(btn, n, s) {
+  popupMenu(btn, [
+    { label: 'Open terminal', icon: 'terminal', run: () => { location.hash = sessionHref(n, s); } },
+    s.remoteUrl && { label: 'Open in claude.ai', icon: 'external', run: () => window.open(s.remoteUrl, '_blank', 'noopener') },
+    { label: 'Send message…', icon: 'send', run: () => messageDialog(`${n.name}/${s.name}`) },
+    '-',
+    s.running ? { label: 'Restart', icon: 'restart', run: () => sessionAction(n, s, 'restart') } : { label: 'Start', icon: 'play', run: () => sessionAction(n, s, 'start') },
+    s.running && { label: 'Stop', icon: 'stop', run: () => sessionAction(n, s, 'stop') },
+    { label: 'Change model…', icon: 'edit', run: () => modelDialog(n, s) },
+    '-',
+    { label: 'Remove session', icon: 'trash', danger: true, run: () => sessionAction(n, s, 'remove') },
+  ].filter(Boolean));
+}
+
+function sessionRow(n, s, { showNode = true } = {}) {
+  const more = h('button.btn.ghost.sm.icon', { title: 'More', onclick: (e) => { e.preventDefault(); sessionMenu(more, n, s); } }, icon('more'));
+  return h('div.list-item',
+    stateDot(s),
+    h('div.main-col',
+      h('div.title', h('a.ellipsis', { href: sessionHref(n, s) }, s.name), showNode && h('span.faint.small.nowrap', `on ${n.name}`)),
+      h('div.sub.ellipsis', `/workspace/${s.folder}`, s.model ? ` · ${s.model}` : '', s.lastActivity ? ` · active ${ago(s.lastActivity)}` : '')),
+    h('div.hide-sm', stateBadge(s)),
+    h('div.actions',
+      s.remoteUrl && h('a.btn.ghost.sm.icon', { href: s.remoteUrl, target: '_blank', rel: 'noopener', title: 'Open in claude.ai (Remote Control)' }, icon('external')),
+      h('a.btn.sm', { href: sessionHref(n, s) }, icon('terminal'), h('span.hide-sm', 'Open')),
+      more));
+}
+
+export function newSessionDialog(preNode, preFolder) {
+  const online = store.nodes.filter((n) => n.online);
+  if (!online.length) { toast('No online nodes. Add a worker first.', 'err'); return; }
+  let mode = preFolder ? 'existing' : 'new';
+  const nodeSel = h('select.input', online.map((n) => h('option', { value: n.id, selected: n.id === preNode }, n.name)));
+  const name = h('input.input', { placeholder: 'my-project', value: preFolder || '', autocomplete: 'off', spellcheck: false });
+  const git = h('input.input.mono', { placeholder: 'https://github.com/owner/repo.git (optional)', autocomplete: 'off', spellcheck: false });
+  const folderSel = h('select.input');
+  const model = h('select.input', ['', 'opus', 'sonnet', 'fable', 'haiku'].map((m) => h('option', { value: m }, m || 'Default model')));
+  const folderField = h('div.field', h('label', 'Folder'), folderSel, h('div.hint', 'Existing folders in this node\'s workspace. Folders with history resume their last conversation.'));
+  const gitField = h('div.field', h('label', 'Clone a repository'), git, h('div.hint', 'Leave empty to start with an empty folder.'));
+  const seg = h('div.seg');
+  const loadFolders = async () => {
+    mount(folderSel, h('option', 'Loading…'));
+    try {
+      const list = await rpc(nodeSel.value, 'workspace.list');
+      const free = list.filter((f) => !f.session);
+      mount(folderSel, free.length ? free.map((f) => h('option', { value: f.folder, selected: f.folder === preFolder }, `${f.folder}${f.git ? `  (${f.git})` : ''}${f.hasHistory ? '  · has history' : ''}`)) : h('option', { value: '' }, 'No free folders'));
+      if (mode === 'existing' && !name.value) name.value = folderSel.value;
+    } catch (e) { mount(folderSel, h('option', { value: '' }, e.message)); }
+  };
+  const render = () => {
+    mount(seg, ['new', 'existing'].map((m) => h('button', { type: 'button', class: mode === m ? 'on' : '', onclick: () => { mode = m; render(); } }, m === 'new' ? 'New folder' : 'Existing folder')));
+    folderField.style.display = mode === 'existing' ? '' : 'none';
+    gitField.style.display = mode === 'new' ? '' : 'none';
+    if (mode === 'existing') loadFolders();
+  };
+  folderSel.addEventListener('change', () => { name.value = folderSel.value; });
+  nodeSel.addEventListener('change', () => mode === 'existing' && loadFolders());
+  git.addEventListener('input', () => {
+    const m = /([^/]+?)(\.git)?\/?$/.exec(git.value.trim());
+    if (m && !name.dataset.touched) name.value = m[1];
+  });
+  name.addEventListener('input', () => { name.dataset.touched = '1'; });
+  render();
+  modal({
+    title: 'New session',
+    text: 'Starts Claude Code in a project folder with permissions bypassed and Remote Control on. It keeps running in the background and resumes its conversation after restarts.',
+    body: h('div',
+      h('div.field', h('label', 'Node'), nodeSel),
+      h('div.field', h('label', 'Source'), seg),
+      folderField, gitField,
+      h('div.form-grid', { style: { marginTop: '14px' } },
+        h('div.field', h('label', 'Session name'), name, h('div.hint', 'Also the folder name for new folders.')),
+        h('div.field', h('label', 'Model'), model))),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Create session', kind: 'primary',
+        run: async () => {
+          const params = { name: name.value.trim(), model: model.value || undefined };
+          if (mode === 'existing') params.folder = folderSel.value;
+          else if (git.value.trim()) params.git = git.value.trim();
+          if (!params.name) throw new Error('Give the session a name');
+          if (mode === 'existing' && !params.folder) throw new Error('Pick a folder');
+          await rpc(nodeSel.value, 'session.create', params);
+          toast(`Session ${params.name} started`);
+          location.hash = `#/s/${nodeSel.value}/${encodeURIComponent(params.name)}`;
+        },
+      },
+    ],
+  });
+}
+
+function modelDialog(n, s) {
+  const model = h('select.input', ['', 'opus', 'sonnet', 'fable', 'haiku'].map((m) => h('option', { value: m, selected: (s.model || '') === m }, m || 'Default model')));
+  modal({
+    title: `Model for ${s.name}`,
+    text: 'Applied the next time the session starts. You can also switch inside Claude with /model.',
+    body: h('div.field', h('label', 'Model'), model),
+    actions: [
+      { label: 'Cancel' },
+      { label: 'Save', run: async () => { await rpc(n.id, 'session.update', { name: s.name, model: model.value }); toast('Saved'); } },
+      s.running && { label: 'Save & restart', kind: 'primary', run: async () => { await rpc(n.id, 'session.update', { name: s.name, model: model.value }); await rpc(n.id, 'session.restart', { name: s.name }); toast('Restarted with new model'); } },
+    ].filter(Boolean),
+  });
+}
+
+export function messageDialog(to) {
+  const targets = store.sessions();
+  const sel = h('select.input', targets.map((s) => {
+    const a = `${s.node.name}/${s.name}`;
+    return h('option', { value: a, selected: a === to }, `${a}${s.running ? '' : ' (stopped)'}`);
+  }));
+  const body = h('textarea.input', { placeholder: 'Message to type into the session\'s prompt…', rows: 5 });
+  body.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) m.el.querySelector('.btn.primary').click(); });
+  const m = modal({
+    title: 'Send message',
+    text: 'The message is pasted into the session as a prompt, tagged as coming from web/admin.',
+    body: h('div', h('div.field', h('label', 'To'), sel), h('div.field', h('label', 'Message'), body, h('div.hint', 'Ctrl/⌘ + Enter to send'))),
+    actions: [
+      { label: 'Cancel' },
+      { label: 'Send', kind: 'primary', run: async () => { await api('/messages', { method: 'POST', body: { to: sel.value, body: body.value } }); toast(`Delivered to ${sel.value}`); } },
+    ],
+  });
+}
+
+// ---------- overview ----------
+
+export function overview() {
+  const kpis = h('div.grid.kpis');
+  const nodesEl = h('div.grid.nodes');
+  const sessionsEl = h('div.list');
+  const feed = h('div.feed');
+  const el = page(
+    pageHead('Overview', 'Every node and Claude session in the fleet.',
+      h('button.btn', { onclick: () => messageDialog() }, icon('send'), 'Message'),
+      h('button.btn.primary', { onclick: () => newSessionDialog() }, icon('plus'), 'New session')),
+    kpis,
+    h('div.grid.two',
+      h('div.stack', h('div.row', h('h3', 'Nodes'), h('span.spacer'), h('a.small', { href: '#/add' }, '+ Add worker')), nodesEl),
+      h('div.stack',
+        h('div.row', h('h3', 'Sessions'), h('span.spacer'), h('a.small', { href: '#/sessions' }, 'All sessions →')),
+        h('div.card', sessionsEl),
+        h('h3', { style: { marginTop: '8px' } }, 'Activity'),
+        h('div.card', feed))));
+
+  const loadFeed = async () => {
+    try {
+      const ev = await api('/events?limit=40');
+      const name = (id) => store.node(id)?.name;
+      mount(feed, ev.length ? ev.map((e) => h('div.ev', { class: e.level }, h('time', { title: datetime(e.ts) }, clock(e.ts)), h('span', e.node_id && name(e.node_id) && !e.text.includes(name(e.node_id)) ? `${name(e.node_id)}: ${e.text}` : e.text))) : h('div.empty.small', 'No activity yet'));
+    } catch {}
+  };
+  loadFeed();
+  const t = setInterval(loadFeed, 15_000);
+
+  const update = (kind) => {
+    if (kind === 'event') return loadFeed();
+    if (kind !== 'state' && kind !== 'conn') return;
+    const nodes = store.nodes;
+    const all = store.sessions();
+    const gpus = nodes.filter((n) => n.online).flatMap((n) => n.metrics?.gpus || []);
+    const gpuBusy = gpus.filter((g) => (g.util ?? 0) > 10).length;
+    mount(kpis,
+      h('div.card.kpi', h('div.label', 'Nodes online'), h('div.value', nodes.filter((n) => n.online).length, h('small', ` / ${nodes.length}`))),
+      h('div.card.kpi', h('div.label', 'Sessions running'), h('div.value', all.filter((s) => s.running).length, h('small', ` / ${all.length}`))),
+      h('div.card.kpi', h('div.label', 'Working right now'), h('div.value', all.filter((s) => s.state === 'working').length)),
+      h('div.card.kpi', h('div.label', 'GPUs busy'), h('div.value', gpuBusy, h('small', ` / ${gpus.length}`))));
+    if (!store.loaded) { mount(nodesEl, h('div.card', loading())); return; }
+    mount(nodesEl, nodes.length ? nodes.map(nodeCard) : h('div.card', empty('server', 'No workers yet', 'Install the agent on a machine with one command and it shows up here.', h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add a worker'))));
+    const sorted = [...all].sort((a, b) => (b.running - a.running) || (b.lastActivity || 0) - (a.lastActivity || 0)).slice(0, 12);
+    mount(sessionsEl, sorted.length ? sorted.map((s) => sessionRow(s.node, s)) : empty('terminal', 'No sessions', 'Create a session to start Claude Code in a project folder.', h('button.btn.primary', { onclick: () => newSessionDialog() }, icon('plus'), 'New session')));
+  };
+  return { el, update, dispose: () => clearInterval(t) };
+}
+
+function nodeCard(n) {
+  const gpuNames = [...new Set((n.info?.gpus || []).map((g) => g.name.replace(/NVIDIA |GeForce /g, '')))];
+  return h('div.card.node-card', { class: n.online ? '' : 'node-off', onclick: (e) => { if (!e.target.closest('a,button')) location.hash = `#/n/${n.id}`; } },
+    h('div.card-head',
+      h('span.dot', { class: n.online ? 'ok' : '' }),
+      h('div.grow', { style: { minWidth: 0 } }, h('h2.ellipsis', n.name), h('div.faint.small.ellipsis', [n.info?.tailscaleIp, n.info?.os].filter(Boolean).join(' · ') || '—')),
+      claudeBadge(n)),
+    h('div.card-body',
+      nodeMeters(n),
+      gpuNames.length ? h('div.faint.small', { style: { marginTop: '10px' } }, `${n.info.gpus.length}× ${gpuNames.join(', ')}`) : null,
+      h('div.sessions-mini', n.sessions.length
+        ? n.sessions.map((s) => h('a.chip', { href: sessionHref(n, s) }, stateDot(s), h('span.ellipsis', s.name)))
+        : h('span.faint.small', 'No sessions'))));
+}
+
+// ---------- sessions list ----------
+
+export function sessions() {
+  let filter = localStorage.getItem('fleet.sessFilter') || 'all';
+  let q = '';
+  const listEl = h('div.list');
+  const seg = h('div.seg');
+  const search = h('input.input', { placeholder: 'Filter by name, folder or node…', style: { maxWidth: '320px' }, oninput: () => { q = search.value.toLowerCase(); update('state'); } });
+  const el = page(
+    pageHead('Sessions', 'One Claude Code session per project folder. Sessions keep running in tmux when nobody is watching.',
+      h('button.btn.primary', { onclick: () => newSessionDialog() }, icon('plus'), 'New session')),
+    h('div.row.wrap', { style: { marginBottom: '14px' } }, seg, h('span.spacer'), search),
+    h('div.card', listEl));
+  const update = (kind) => {
+    if (kind !== 'state') return;
+    mount(seg, [['all', 'All'], ['running', 'Running'], ['working', 'Working'], ['stopped', 'Stopped']].map(([k, label]) =>
+      h('button', { class: filter === k ? 'on' : '', onclick: () => { filter = k; localStorage.setItem('fleet.sessFilter', k); update('state'); } }, label)));
+    let all = store.sessions();
+    if (filter === 'running') all = all.filter((s) => s.running);
+    if (filter === 'working') all = all.filter((s) => s.state === 'working');
+    if (filter === 'stopped') all = all.filter((s) => !s.running);
+    if (q) all = all.filter((s) => `${s.name} ${s.folder} ${s.node.name}`.toLowerCase().includes(q));
+    all.sort((a, b) => a.node.name.localeCompare(b.node.name) || a.name.localeCompare(b.name));
+    if (!store.loaded) return mount(listEl, loading());
+    mount(listEl, all.length ? all.map((s) => sessionRow(s.node, s)) : empty('terminal', store.sessions().length ? 'Nothing matches' : 'No sessions yet', store.sessions().length ? 'Try another filter.' : 'Create one to start Claude Code in a project folder.', !store.sessions().length && h('button.btn.primary', { onclick: () => newSessionDialog() }, icon('plus'), 'New session')));
+  };
+  return { el, update };
+}
+
+// ---------- session terminal ----------
+
+export function sessionView(nodeId, name) {
+  const titleEl = h('div.title');
+  const badgeEl = h('span');
+  const actions = h('div.btn-row');
+  const host = h('div.term-host');
+  const wrap = h('div.term-wrap', host);
+  const msgInput = h('textarea.input', { placeholder: 'Type a prompt and press Enter to send it to Claude (Shift+Enter for a new line)…', rows: 1 });
+  const msgBar = h('div.msgbar', msgInput, h('button.btn.primary.icon', { title: 'Send', onclick: () => sendPrompt() }, icon('send')));
+  msgBar.style.display = localStorage.getItem('fleet.msgbar') === '1' ? '' : 'none';
+  const el = h('div.term-page', h('div.term-head',
+    h('a.btn.ghost.sm.icon', { href: `#/n/${nodeId}`, title: 'Back to node' }, '←'),
+    titleEl, badgeEl, h('span.spacer'), actions), wrap);
+  let tv = null;
+  const sendPrompt = () => {
+    const v = msgInput.value;
+    if (!v.trim() || !tv) return;
+    tv.send(`\x1b[200~${v}\x1b[201~`);
+    setTimeout(() => tv.send('\r'), 120);
+    msgInput.value = '';
+    msgInput.style.height = '';
+  };
+  msgInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendPrompt(); }
+  });
+  msgInput.addEventListener('input', () => { msgInput.style.height = 'auto'; msgInput.style.height = `${Math.min(160, msgInput.scrollHeight)}px`; });
+
+  let started = false;
+  const update = (kind) => {
+    if (kind !== 'state') return;
+    const n = store.node(nodeId);
+    const s = n?.sessions.find((x) => x.name === name);
+    if (!store.loaded) return;
+    if (!n || !s) {
+      if (!started) mount(wrap, h('div.empty', h('h2', 'Session not found'), h('p', `${name} doesn't exist on this node anymore.`), h('a.btn', { href: '#/sessions' }, 'All sessions')));
+      return;
+    }
+    document.title = `${s.name} · ${n.name} — Claude Fleet`;
+    mount(titleEl, h('b', s.name), h('span.mono', `${n.name}:/workspace/${s.folder}`));
+    mount(badgeEl, n.online ? stateBadge(s) : h('span.badge.err', 'Node offline'));
+    const more = h('button.btn.sm.icon', { title: 'More', onclick: () => sessionMenu(more, n, s) }, icon('more'));
+    mount(actions,
+      s.remoteUrl && h('a.btn.sm', { href: s.remoteUrl, target: '_blank', rel: 'noopener', title: 'Continue this session on claude.ai or the Claude app' }, icon('external'), h('span.hide-sm', 'claude.ai')),
+      h('button.btn.sm', { title: 'Toggle prompt box (handy on phones and for IME input)', onclick: () => { const on = msgBar.style.display === 'none'; msgBar.style.display = on ? '' : 'none'; localStorage.setItem('fleet.msgbar', on ? '1' : '0'); tv?.scheduleFit(); if (on) msgInput.focus(); } }, icon('message'), h('span.hide-sm', 'Prompt box')),
+      h('button.btn.sm.icon.hide-sm', { title: 'Smaller text', onclick: () => tv?.setFontSize(-1) }, 'A−'),
+      h('button.btn.sm.icon.hide-sm', { title: 'Larger text', onclick: () => tv?.setFontSize(1) }, 'A+'),
+      h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, () => rpc(n.id, 'session.restart', { name: s.name }), 'Restarted') }, icon('restart'), h('span.hide-sm', 'Restart')),
+      more);
+    if (!started) {
+      started = true;
+      tv = new TerminalView(host, { node: n.id, target: { type: 'session', name: s.name } });
+      el.append(msgBar, keybar(tv));
+      setTimeout(() => tv.focus(), 50);
+    }
+  };
+  return { el, update, dispose: () => { tv?.dispose(); document.title = 'Claude Fleet'; } };
+}
+
+// Node shell or Claude login terminal.
+export function auxTerminal(nodeId, kind) {
+  const host = h('div.term-host');
+  const n0 = store.node(nodeId);
+  const titleEl = h('div.title');
+  const el = h('div.term-page', h('div.term-head',
+    h('a.btn.ghost.sm.icon', { href: `#/n/${nodeId}`, title: 'Back to node' }, '←'), titleEl, h('span.spacer'),
+    kind === 'login' && h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, async () => { const c = await rpc(nodeId, 'claude.status'); toast(c.loggedIn ? `Signed in as ${c.email}` : 'Not signed in yet', c.loggedIn ? 'ok' : 'err'); if (c.loggedIn) location.hash = `#/n/${nodeId}`; }) }, icon('refresh'), 'Check sign-in')),
+  h('div.term-wrap', host));
+  let tv = null;
+  const update = () => {
+    const n = store.node(nodeId);
+    mount(titleEl, h('b', kind === 'login' ? 'Sign in to Claude' : 'Shell'), h('span', kind === 'login'
+      ? `${n?.name || ''} · open the link, approve, then paste the code here`
+      : `${n?.name || ''} · persistent tmux shell in /workspace`));
+    if (!tv && n?.online) {
+      tv = new TerminalView(host, { node: nodeId, target: { type: kind }, autoReconnect: kind === 'shell' });
+      el.append(keybar(tv));
+      setTimeout(() => tv.focus(), 50);
+    }
+  };
+  if (!n0) setTimeout(update, 300);
+  return { el, update: (k) => k === 'state' && update(), dispose: () => tv?.dispose() };
+}
+
+// ---------- nodes ----------
+
+export function nodes() {
+  const grid = h('div.grid.nodes');
+  const el = page(pageHead('Nodes', 'Machines running the claude-fleet agent, connected over Tailscale.', h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add worker')), grid);
+  return {
+    el,
+    update: (k) => {
+      if (k !== 'state') return;
+      if (!store.loaded) return mount(grid, h('div.card', loading()));
+      mount(grid, store.nodes.length ? store.nodes.map(nodeCard) : h('div.card', empty('server', 'No workers yet', 'Install the agent on a machine with one command.', h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add a worker'))));
+    },
+  };
+}
+
+export function nodeView(nodeId) {
+  const head = h('div');
+  const infoEl = h('div.card-body');
+  const metricsEl = h('div.card-body');
+  const claudeEl = h('div.card-body');
+  const sessEl = h('div.list');
+  const foldersEl = h('div.list');
+  const el = page(head,
+    h('div.grid.two',
+      h('div.stack',
+        h('div.card', h('div.card-head', h('h2.grow', 'Sessions'), h('button.btn.sm.primary', { onclick: () => newSessionDialog(nodeId) }, icon('plus'), 'New session')), sessEl),
+        h('div.card', h('div.card-head', h('h2.grow', 'Workspace folders'), h('button.btn.sm.ghost.icon', { title: 'Refresh', onclick: () => loadFolders() }, icon('refresh'))), foldersEl)),
+      h('div.stack',
+        h('div.card', h('div.card-head', h('h2.grow', 'Claude account')), claudeEl),
+        h('div.card', h('div.card-head', h('h2.grow', 'Live usage')), metricsEl),
+        h('div.card', h('div.card-head', h('h2.grow', 'System')), infoEl))));
+
+  const loadFolders = async () => {
+    const n = store.node(nodeId);
+    if (!n?.online) { mount(foldersEl, h('div.empty.small', 'Node is offline')); return; }
+    mount(foldersEl, loading());
+    try {
+      const list = await rpc(nodeId, 'workspace.list');
+      mount(foldersEl, list.length ? list.map((f) => h('div.list-item',
+        icon(f.git ? 'git' : 'folder'),
+        h('div.main-col', h('div.title', f.folder), h('div.sub', [f.git && `branch ${f.git}`, f.hasHistory && 'has Claude history', f.mtime && `modified ${ago(f.mtime)}`].filter(Boolean).join(' · '))),
+        f.session
+          ? h('a.btn.sm', { href: `#/s/${nodeId}/${encodeURIComponent(f.session)}` }, icon('terminal'), 'Open')
+          : h('button.btn.sm', { onclick: () => newSessionDialog(nodeId, f.folder) }, icon('play'), 'Start session'))) : h('div.empty.small', 'The workspace is empty.'));
+    } catch (e) { mount(foldersEl, h('div.empty.small', e.message)); }
+  };
+
+  let foldersLoaded = false;
+  const update = (k) => {
+    if (k !== 'state' && k !== 'conn') return;
+    const n = store.node(nodeId);
+    if (!store.loaded) return;
+    if (!n) { mount(el, empty('server', 'Node not found', 'It may have been removed.', h('a.btn', { href: '#/nodes' }, 'All nodes'))); return; }
+    if (n.online && !foldersLoaded) { foldersLoaded = true; loadFolders(); }
+    const more = h('button.btn.icon', { title: 'More', onclick: () => popupMenu(more, [
+      { label: 'Rename node…', icon: 'edit', run: () => renameNode(n) },
+      { label: 'Refresh info', icon: 'refresh', run: () => rpc(n.id, 'node.refresh').then(() => toast('Refreshed')).catch((e) => toast(e.message, 'err')) },
+      { label: 'Update Claude Code', icon: 'download', run: () => { toast('Updating Claude Code…'); rpc(n.id, 'claude.update').then(() => toast('Claude Code updated; restart sessions to use it')).catch((e) => toast(e.message, 'err', 8000)); } },
+      '-',
+      { label: 'Remove node', icon: 'trash', danger: true, run: () => removeNode(n) },
+    ]) }, icon('more'));
+    mount(head, h('div.page-head',
+      h('div.grow', h('div.crumbs', h('a', { href: '#/nodes' }, 'Nodes'), ' / '),
+        h('div.row', h('h1', n.name), n.online ? h('span.badge.ok', h('span.dot.ok'), 'Online') : h('span.badge', 'Offline'), claudeBadge(n)),
+        h('p', [n.info?.hostname, n.info?.tailscaleIp, n.online ? null : `last seen ${ago(n.lastSeen)}`].filter(Boolean).join(' · '))),
+      h('div.btn-row',
+        h('a.btn', { href: `#/n/${n.id}/shell`, class: n.online ? '' : 'disabled' }, icon('terminal'), 'Shell'),
+        more)));
+    mount(sessEl, n.sessions.length ? n.sessions.map((s) => sessionRow(n, s, { showNode: false })) : empty('terminal', 'No sessions on this node', 'Start one in a new or existing folder.', h('button.btn.primary', { onclick: () => newSessionDialog(n.id) }, icon('plus'), 'New session')));
+    mount(metricsEl, nodeMeters(n), n.metrics && h('div.faint.small', { style: { marginTop: '10px' } }, `Load ${n.metrics.load.join(' / ')} · up ${duration(n.metrics.uptime)}`));
+    const i = n.info || {};
+    const kv = (k, v) => v ? h('div.row', { style: { padding: '5px 0', borderTop: '1px solid var(--border)' } }, h('span.faint', { style: { width: '120px', flex: 'none' } }, k), h('span.ellipsis', v)) : null;
+    mount(infoEl,
+      kv('Hostname', i.hostname), kv('OS', i.os), kv('Kernel', i.kernel), kv('CPU', i.cpuModel && `${i.cpuModel} (${i.cpus} threads)`),
+      kv('Memory', i.memTotal && bytes(i.memTotal, 0)), kv('GPUs', (i.gpus || []).map((g) => `${g.index}: ${g.name}`).join(', ') || 'none'),
+      kv('Workspace', i.workspace), kv('Tailscale IP', i.tailscaleIp), kv('Network', i.network), kv('Agent', i.agentVersion && `v${i.agentVersion}`), kv('Claude Code', i.claude?.version));
+    const c = i.claude;
+    mount(claudeEl, !c ? h('div.faint', 'Unknown') : c.loggedIn
+      ? h('div.stack',
+        h('div.row', h('span.dot.ok'), h('div', h('b', c.email || 'Signed in'), h('div.faint.small', [c.org, c.plan && `${c.plan} plan`, c.expires && `token renews by ${datetime(Date.parse(c.expires))}`].filter(Boolean).join(' · ')))),
+        h('div.btn-row',
+          h('button.btn.sm', { onclick: (e) => busy(e.currentTarget, () => rpc(n.id, 'claude.status'), 'Status refreshed') }, icon('refresh'), 'Refresh'),
+          h('a.btn.sm', { href: `#/n/${n.id}/login` }, icon('user'), 'Switch account'),
+          h('button.btn.sm.danger', { onclick: async (e) => { if (await confirmDialog({ title: 'Sign out of Claude on this node?', text: 'Every session on this node shares this login and will stop working until you sign in again.', confirm: 'Sign out', danger: true })) busy(e.target.closest('button'), () => rpc(n.id, 'claude.logout'), 'Signed out'); } }, 'Sign out')))
+      : h('div.stack',
+        h('p.muted', { style: { margin: 0 } }, 'Sessions on this node need a Claude subscription login. Sign in once; every session on the node shares it.'),
+        h('div.btn-row', h('a.btn.primary', { href: `#/n/${n.id}/login`, class: n.online ? '' : 'disabled' }, icon('key'), 'Sign in to Claude'),
+          h('button.btn.sm.ghost', { onclick: (e) => busy(e.currentTarget, () => rpc(n.id, 'claude.status')) }, icon('refresh'), 'Re-check'))));
+  };
+  return { el, update };
+}
+
+function renameNode(n) {
+  const input = h('input.input', { value: n.name });
+  modal({
+    title: 'Rename node', text: 'Used in session addresses (node/session) and in Remote Control session names.',
+    body: h('div.field', h('label', 'Name'), input),
+    actions: [{ label: 'Cancel' }, { label: 'Rename', kind: 'primary', run: async () => { await api(`/nodes/${n.id}`, { method: 'PATCH', body: { name: input.value } }); toast('Renamed'); } }],
+  });
+}
+
+async function removeNode(n) {
+  const ok = await confirmDialog({
+    title: `Remove ${n.name} from the fleet?`,
+    text: 'The node\'s credentials are revoked and it disconnects. Its containers, workspace and sessions stay on the machine; run "fleet-worker uninstall" there to remove them, or reinstall with a new enrollment token to rejoin.',
+    confirm: 'Remove node', danger: true,
+  });
+  if (!ok) return;
+  try { await api(`/nodes/${n.id}`, { method: 'DELETE' }); toast('Node removed'); location.hash = '#/nodes'; } catch (e) { toast(e.message, 'err'); }
+}
+
+// ---------- messages ----------
+
+export function messages() {
+  const listEl = h('div');
+  const el = page(pageHead('Messages', 'Messages between sessions. Sessions send them with the fleet CLI (fleet send node/session "…"); you can send from here too.',
+    h('button.btn.primary', { onclick: () => messageDialog() }, icon('send'), 'New message')), h('div.card', listEl));
+  let items = [];
+  const render = () => mount(listEl, items.length ? items.map((m) => h('div.msg',
+    h('div.meta', h('b', m.from_addr), '→', h('b', m.to_addr), h('span', datetime(m.ts)), m.status === 'failed' ? h('span.badge.err', `failed: ${m.error}`) : h('span.badge.ok', 'delivered')),
+    h('pre', m.body))) : empty('message', 'No messages yet', 'When sessions talk to each other with "fleet send", the conversation shows up here.'));
+  api('/messages').then((r) => { items = r; render(); }).catch((e) => toast(e.message, 'err'));
+  mount(listEl, loading());
+  return { el, update: (k, d) => { if (k === 'message') { items.unshift(d); render(); } } };
+}
+
+// ---------- add worker ----------
+
+export function addWorker() {
+  const tokSel = h('select.input');
+  const nameIn = h('input.input', { placeholder: 'Defaults to the machine hostname' });
+  const wsIn = h('input.input.mono', { placeholder: '/opt/claude-fleet/workspace (default)' });
+  const gpuSel = h('select.input', h('option', { value: 'auto' }, 'Use all GPUs (auto-detect)'), h('option', { value: 'none' }, 'No GPU'));
+  const cmdBox = h('div');
+  const tsWarn = h('div');
+  const el = h('div.page', h('div.page-narrow',
+    pageHead('Add a worker', 'Run one command on any Linux machine with Docker. It joins your tailnet, pulls the agent image from GitHub, and connects to this control plane.'),
+    h('div.steps',
+      h('div.step', h('div', h('h2', 'Choose an enrollment token'), h('p.muted', 'Tokens let new machines register. Revoke one any time; already-enrolled nodes keep working.'),
+        h('div.row', { style: { marginTop: '10px' } }, tokSel, h('button.btn', { onclick: () => newToken() }, icon('plus'), 'New token')))),
+      h('div.step', h('div', h('h2', 'Options'), h('p.muted', 'Optional. Leave empty for sensible defaults.'),
+        h('div.form-grid', { style: { marginTop: '10px' } },
+          h('div.field', h('label', 'Node name'), nameIn),
+          h('div.field', h('label', 'GPUs'), gpuSel)),
+        h('div.field', { style: { marginTop: '14px' } }, h('label', 'Workspace folder on the host'), wsIn, h('div.hint', 'Mounted as /workspace in the container. Each project folder in it can run one Claude session.')))),
+      h('div.step', h('div', h('h2', 'Run this on the machine'), tsWarn, cmdBox)),
+      h('div.step', h('div', h('h2', 'Sign in to Claude'), h('p.muted', 'The node appears here within a minute. Open it and click "Sign in to Claude" to log in with your subscription; every session on the node shares that login.'))))));
+
+  const loadTokens = async (select) => {
+    const toks = await api('/enroll-tokens');
+    mount(tokSel, toks.length ? toks.map((t) => h('option', { value: t.id, selected: t.id === select }, `${t.name} · ${t.uses} use${t.uses === 1 ? '' : 's'}${t.expires ? ` · expires ${datetime(t.expires)}` : ''}`)) : h('option', { value: '' }, 'No tokens yet'));
+    if (!toks.length) { await createToken('default'); return; }
+    renderCmd();
+  };
+  const createToken = async (name, days) => {
+    const t = await api('/enroll-tokens', { method: 'POST', body: { name, expiresDays: days } });
+    await loadTokens(t.id);
+  };
+  const newToken = () => {
+    const name = h('input.input', { placeholder: 'e.g. lab-gpu-boxes' });
+    const exp = h('select.input', [['0', 'Never expires'], ['1', '1 day'], ['7', '7 days'], ['30', '30 days']].map(([v, l]) => h('option', { value: v }, l)));
+    modal({ title: 'New enrollment token', body: h('div', h('div.field', h('label', 'Label'), name), h('div.field', h('label', 'Expiry'), exp)),
+      actions: [{ label: 'Cancel' }, { label: 'Create', kind: 'primary', run: () => createToken(name.value || 'token', Number(exp.value)) }] });
+  };
+  const renderCmd = async () => {
+    if (!tokSel.value) return mount(cmdBox, h('p.faint', 'Create a token first.'));
+    const qs = new URLSearchParams({ token: tokSel.value });
+    if (nameIn.value.trim()) qs.set('name', nameIn.value.trim());
+    if (wsIn.value.trim()) qs.set('workspace', wsIn.value.trim());
+    if (gpuSel.value === 'none') qs.set('gpu', 'none');
+    try {
+      const r = await api(`/install-command?${qs}`);
+      mount(tsWarn, r.tsKeySet ? null : h('p', { style: { color: 'var(--warn)' } }, 'No Tailscale auth key is set. Add one in Settings, or the machine must already be on your tailnet.'));
+      const box = (cmd) => { const b = h('button.btn.sm.copy', { onclick: () => copyText(cmd, b) }, icon('copy'), 'Copy'); return h('div.codebox', cmd, b); };
+      mount(cmdBox,
+        h('p.muted', 'Needs root (sudo), curl and Docker. For GPUs, the NVIDIA driver and NVIDIA Container Toolkit (the installer offers to set up the toolkit).'),
+        box(r.github),
+        h('details', { style: { marginTop: '10px' } }, h('summary.faint.small', { style: { cursor: 'pointer' } }, 'Machine already on the tailnet but without GitHub access? Install from this server instead'),
+          h('div', { style: { marginTop: '8px' } }, box(r.direct))),
+        h('p.faint.small', 'The command contains your enrollment token and Tailscale auth key. Treat it like a password.'));
+    } catch (e) { mount(cmdBox, h('p', { style: { color: 'var(--err)' } }, e.message)); }
+  };
+  tokSel.addEventListener('change', renderCmd);
+  for (const i of [nameIn, wsIn]) i.addEventListener('input', () => { clearTimeout(i._t); i._t = setTimeout(renderCmd, 250); });
+  gpuSel.addEventListener('change', renderCmd);
+  loadTokens().catch((e) => toast(e.message, 'err'));
+
+  const knownIds = new Set(store.nodes.map((n) => n.id));
+  return {
+    el,
+    update: (k) => {
+      if (k !== 'state') return;
+      for (const n of store.nodes) {
+        if (!knownIds.has(n.id)) { knownIds.add(n.id); if (store.loaded) toast(`${n.name} joined the fleet`); }
+      }
+    },
+  };
+}
+
+// ---------- settings ----------
+
+export function settings() {
+  const body = h('div', loading());
+  const el = h('div.page', h('div.page-narrow', pageHead('Settings', 'Fleet-wide configuration. Changes are pushed to connected nodes immediately.'), body));
+  const secretField = (label, key, s, hint) => {
+    const input = h('input.input.mono', { type: 'password', placeholder: s[key].set ? `Saved (${s[key].preview}). Type to replace.` : 'Not set', autocomplete: 'off' });
+    input.dataset.key = key;
+    return h('div.field', h('label', label), h('div.row', input, s[key].set && h('button.btn.sm.ghost', { type: 'button', onclick: async (e) => { if (await confirmDialog({ title: `Clear ${label}?`, confirm: 'Clear', danger: true })) { await busy(e.target.closest('button'), () => api('/settings', { method: 'PUT', body: { [key]: '' } }), 'Cleared'); load(); } } }, 'Clear')), hint && h('div.hint', hint));
+  };
+  const textField = (label, key, s, hint, opts = {}) => {
+    const input = h(opts.area ? 'textarea.input' : 'input.input', { value: s[key] || '', placeholder: opts.placeholder || '', class: opts.mono ? 'mono' : '' });
+    input.dataset.key = key;
+    return h('div.field', h('label', label), input, hint && h('div.hint', hint));
+  };
+  const section = (title, sub, ...fields) => {
+    const form = h('form', ...fields, h('div.btn-row', { style: { marginTop: '16px' } }, h('button.btn.primary', { type: 'submit' }, 'Save')));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const payload = {};
+      for (const i of form.querySelectorAll('[data-key]')) {
+        if (i.type === 'password') { if (i.value) payload[i.dataset.key] = i.value; } else payload[i.dataset.key] = i.value;
+      }
+      await busy(form.querySelector('button[type=submit]'), () => api('/settings', { method: 'PUT', body: payload }), 'Saved').catch(() => {});
+      load();
+    });
+    return h('div.card', h('div.card-head', h('div', h('h2', title), sub && h('div.faint.small', sub))), h('div.card-body', form));
+  };
+  const load = async () => {
+    const s = await api('/settings');
+    const cur = h('input.input', { type: 'password', autocomplete: 'current-password' });
+    const nxt = h('input.input', { type: 'password', autocomplete: 'new-password' });
+    mount(body,
+      section('Enrollment', 'Used to build the one-line worker install command.',
+        textField('Control plane URL', 'public_url', s, 'How workers reach this server over Tailscale, e.g. http://100.x.y.z:7800', { mono: true }),
+        secretField('Tailscale auth key', 'ts_authkey', s, 'Workers without Tailscale join the tailnet with this key. Use a reusable key; tag it if you use ACLs.'),
+        h('div.form-grid', { style: { marginTop: '14px' } },
+          textField('GitHub repository', 'repo', s, 'Where install.sh and the agent image come from.', { mono: true }),
+          textField('Branch', 'repo_branch', s, null, { mono: true }))),
+      section('Sessions', 'Applies to every session on every node.',
+        secretField('GitHub token for sessions', 'github_token_sessions', s, 'Exported as GH_TOKEN in every session so Claude can push and open PRs. Prefer a fine-grained token limited to the repos you need.'),
+        h('div.form-grid', { style: { marginTop: '14px' } },
+          textField('Git author name', 'git_name', s),
+          textField('Git author email', 'git_email', s)),
+        textField('Extra claude arguments', 'claude_extra_args', s, 'Appended to every launch, e.g. --effort high. Restart sessions to apply.', { mono: true }),
+        textField('Fleet-wide instructions', 'fleet_claude_md', s, 'Added to the managed CLAUDE.md on every node.', { area: true })),
+      h('div.card', h('div.card-head', h('h2', 'Admin password')), h('div.card-body',
+        h('form', {
+          onsubmit: async (e) => {
+            e.preventDefault();
+            await busy(e.target.querySelector('button'), () => api('/password', { method: 'POST', body: { current: cur.value, next: nxt.value } }), 'Password changed; other browsers were signed out').catch(() => {});
+            cur.value = nxt.value = '';
+          },
+        },
+        h('div.form-grid', h('div.field', h('label', 'Current password'), cur), h('div.field', h('label', 'New password'), nxt)),
+        h('div.btn-row', { style: { marginTop: '16px' } }, h('button.btn', { type: 'submit' }, 'Change password'))))));
+  };
+  load().catch((e) => mount(body, h('p', e.message)));
+  return { el };
+}
+
+export function notFound() {
+  return { el: page(empty('grid', 'Page not found', 'That address doesn\'t match anything here.', h('a.btn', { href: '#/' }, 'Go to overview'))) };
+}

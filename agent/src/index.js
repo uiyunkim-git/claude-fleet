@@ -1,0 +1,389 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import WebSocket from 'ws';
+import pty from 'node-pty';
+import { Sessions, TMUX } from './sessions.js';
+import { collect, gpuStats, tailscaleIp } from './metrics.js';
+import { log, run, readJson, writeJsonAtomic, sleep } from './util.js';
+
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+const HOME = process.env.HOME || '/home/dev';
+const WORKSPACE = path.resolve(process.env.FLEET_WORKSPACE || '/workspace');
+const STATE_DIR = path.join(HOME, '.fleet');
+const CRED_FILE = process.env.FLEET_CRED_FILE || '/etc/fleet/agent/credentials.json';
+const SERVER = (process.env.FLEET_SERVER || '').replace(/\/$/, '');
+const SOCK = path.join(STATE_DIR, 'agent.sock');
+
+if (!SERVER) { console.error('FLEET_SERVER is not set'); process.exit(1); }
+fs.mkdirSync(STATE_DIR, { recursive: true });
+
+let config = readJson(path.join(STATE_DIR, 'config.json'), { nodeName: process.env.FLEET_NODE_NAME || os.hostname() });
+let ws = null;
+let connected = false;
+const terms = new Map(); // ch -> pty
+const pendingReq = new Map();
+
+const send = (obj) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); };
+
+const sessions = new Sessions({
+  home: HOME,
+  workspace: WORKSPACE,
+  stateDir: STATE_DIR,
+  getConfig: () => config,
+  onChange: (list) => send({ t: 'sessions', list }),
+});
+
+// ---------- enrollment ----------
+async function credentials() {
+  const existing = readJson(CRED_FILE, null);
+  if (existing?.nodeId && existing?.secret && existing.server === SERVER) return existing;
+  const token = process.env.FLEET_ENROLL_TOKEN;
+  if (!token) throw new Error(`no credentials in ${CRED_FILE} and FLEET_ENROLL_TOKEN is not set`);
+  const res = await fetch(`${SERVER}/api/agent/enroll`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token, name: process.env.FLEET_NODE_NAME || os.hostname(), hostname: process.env.FLEET_HOST_HOSTNAME || os.hostname() }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(`enrollment failed: ${body.error || res.status}`), { fatal: res.status === 401 });
+  const cred = { server: SERVER, nodeId: body.nodeId, secret: body.secret, name: body.name, enrolled: Date.now() };
+  writeJsonAtomic(CRED_FILE, cred, 0o600);
+  log(`enrolled as ${body.name} (${body.nodeId})`);
+  return cred;
+}
+
+// ---------- static info ----------
+async function claudeInfo() {
+  const env = sessions.sessionEnv();
+  const v = await run('claude', ['--version'], { allowFail: true, env, timeout: 20_000 });
+  const a = await run('claude', ['auth', 'status', '--json'], { allowFail: true, env, timeout: 20_000, cwd: HOME });
+  let auth = null;
+  try { auth = JSON.parse(a.stdout); } catch {}
+  return {
+    version: v.stdout.trim().split(' ')[0] || null,
+    loggedIn: !!auth?.loggedIn,
+    email: auth?.email || null,
+    org: auth?.orgName || null,
+    plan: auth?.subscriptionType || null,
+    authMethod: auth?.authMethod || null,
+    expires: auth?.loginExpiresAt || null,
+  };
+}
+
+async function hostInfo() {
+  const gpus = await gpuStats();
+  let osName = process.env.FLEET_HOST_OS || null;
+  if (!osName) {
+    try { osName = /PRETTY_NAME="([^"]+)"/.exec(fs.readFileSync('/etc/os-release', 'utf8'))[1]; } catch {}
+  }
+  return {
+    hostname: process.env.FLEET_HOST_HOSTNAME || os.hostname(),
+    os: osName,
+    kernel: os.release(),
+    arch: os.arch(),
+    cpuModel: os.cpus()[0]?.model || null,
+    cpus: os.cpus().length,
+    memTotal: os.totalmem(),
+    gpus: gpus.map((g) => ({ index: g.index, name: g.name, memTotal: g.memTotal, uuid: g.uuid })),
+    agentVersion: VERSION,
+    workspace: process.env.FLEET_HOST_WORKSPACE || WORKSPACE,
+    tailscaleIp: tailscaleIp(),
+    network: process.env.FLEET_NETWORK_MODE || null,
+    claude: await claudeInfo(),
+  };
+}
+
+// ---------- config pushed by the server ----------
+const shq = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+async function applyConfig(c) {
+  config = { ...config, ...c };
+  writeJsonAtomic(path.join(STATE_DIR, 'config.json'), config, 0o600);
+  const lines = ['# written by claude-fleet agent; do not edit'];
+  if (config.githubToken) lines.push(`export GH_TOKEN=${shq(config.githubToken)}`, `export GITHUB_TOKEN=${shq(config.githubToken)}`);
+  if (config.claudeArgs) lines.push(`export FLEET_CLAUDE_ARGS=${shq(config.claudeArgs)}`);
+  lines.push(`export FLEET_NODE=${shq(config.nodeName || '')}`);
+  fs.writeFileSync(path.join(STATE_DIR, 'env'), lines.join('\n') + '\n', { mode: 0o600 });
+
+  if (config.gitName) await run('git', ['config', '--global', 'user.name', config.gitName], { allowFail: true });
+  if (config.gitEmail) await run('git', ['config', '--global', 'user.email', config.gitEmail], { allowFail: true });
+  if (config.githubToken) {
+    await run('git', ['config', '--global', 'credential.https://github.com.helper', ''], { allowFail: true });
+    await run('git', ['config', '--global', '--add', 'credential.https://github.com.helper', '!/usr/bin/gh auth git-credential'], { allowFail: true });
+  }
+  writeManagedClaudeMd();
+}
+
+// Every session runs with permissions bypassed, including sessions spawned from claude.ai.
+function ensureClaudeSettings() {
+  const file = path.join(HOME, '.claude', 'settings.json');
+  const s = readJson(file, {});
+  const want = { ...s, skipDangerousModePermissionPrompt: true, permissions: { ...(s.permissions || {}), defaultMode: 'bypassPermissions' } };
+  if (JSON.stringify(want) !== JSON.stringify(s)) writeJsonAtomic(file, want, 0o644);
+}
+
+function writeManagedClaudeMd() {
+  ensureClaudeSettings();
+  const body = `# Claude Fleet worker
+
+You are running inside a claude-fleet worker container on node **${config.nodeName}**.
+
+- Your project folder is your current directory, under \`/workspace\`. Other sessions on this node work in sibling folders.
+- Permissions are bypassed on purpose: this container is a disposable sandbox. You have passwordless \`sudo\`, so install whatever you need (\`sudo apt-get install -y ...\`, \`pip\`, \`uv\`, \`npm\`).
+- GPUs on this node (if any) are available directly; check with \`nvidia-smi\`.
+- Files outside \`/workspace\` and \`$HOME\` are reset when the container image is updated; keep anything that matters in your project folder.
+
+## Talking to other sessions
+Use the \`fleet\` command to coordinate with sessions on this node and on other nodes:
+
+- \`fleet ls\` — list every node and session in the fleet
+- \`fleet send <node>/<session> "message"\` — deliver a message into another session's prompt (\`<session>\` alone means this node)
+- \`fleet whoami\` — print your own address
+
+Messages you receive arrive as a prompt starting with \`[fleet message from <node>/<session>]\`. Reply with \`fleet send\` when an answer is expected.
+${config.claudeMd ? `\n## Fleet-wide instructions\n${config.claudeMd}\n` : ''}`;
+  try {
+    fs.mkdirSync('/etc/claude-code', { recursive: true });
+    fs.writeFileSync('/etc/claude-code/CLAUDE.md', body);
+  } catch (e) { log(`could not write managed CLAUDE.md: ${e.message}`); }
+}
+
+// ---------- terminals ----------
+async function ensureAux(name, cmd, cwd) {
+  const has = await run('tmux', [...TMUX, 'has-session', '-t', `=${name}`], { allowFail: true });
+  if (has.code === 0) return;
+  await run('tmux', [...TMUX, 'new-session', '-d', '-s', name, '-c', cwd, '-x', '200', '-y', '50', ...cmd]);
+}
+
+async function openTerm(ch, target, cols, rows) {
+  cols = Math.max(20, Math.min(500, Number(cols) || 120));
+  rows = Math.max(5, Math.min(200, Number(rows) || 30));
+  let tmuxTarget;
+  if (target?.type === 'session') {
+    const s = sessions.get(target.name);
+    if (!s) throw new Error(`no session ${target.name}`);
+    await sessions.refresh();
+    if (!sessions.live.has(s.name)) await sessions.start(s.name);
+    tmuxTarget = s.name;
+  } else if (target?.type === 'shell') {
+    await ensureAux('_shell', ['bash', '-l'], WORKSPACE);
+    tmuxTarget = '_shell';
+  } else if (target?.type === 'login') {
+    await run('tmux', [...TMUX, 'kill-session', '-t', '=_login'], { allowFail: true });
+    await ensureAux('_login', ['bash', '-lc', 'claude auth login --claudeai; echo; claude auth status --text; echo; echo "[fleet] You can close this window."; sleep 600'], HOME);
+    tmuxTarget = '_login';
+  } else {
+    throw new Error('unknown terminal target');
+  }
+  const p = pty.spawn('tmux', [...TMUX, 'attach-session', '-t', `=${tmuxTarget}`], {
+    name: 'xterm-256color', cols, rows, cwd: HOME,
+    env: { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8' },
+  });
+  terms.set(ch, p);
+  // Coalesce small chunks so a busy TUI doesn't produce thousands of frames per second.
+  let buf = '';
+  let timer = null;
+  const flush = () => { timer = null; if (buf) { send({ t: 'term_data', ch, d: buf }); buf = ''; } };
+  p.onData((d) => {
+    buf += d;
+    if (buf.length > 65536) { clearTimeout(timer); flush(); } else if (!timer) timer = setTimeout(flush, 8);
+  });
+  p.onExit(({ exitCode }) => {
+    flush();
+    terms.delete(ch);
+    send({ t: 'term_exit', ch, code: exitCode });
+    if (target?.type === 'login') refreshInfo().catch(() => {});
+  });
+}
+
+function closeTerm(ch) {
+  const p = terms.get(ch);
+  if (p) { terms.delete(ch); try { p.kill(); } catch {} }
+}
+
+// ---------- RPC from the server ----------
+const handlers = {
+  'session.create': (p) => sessions.create(p),
+  'session.start': (p) => sessions.start(p.name),
+  'session.stop': (p) => sessions.stop(p.name),
+  'session.restart': (p) => sessions.restart(p.name),
+  'session.remove': (p) => sessions.remove(p.name),
+  'session.send': (p) => sessions.send(p.name, String(p.text || ''), p.enter !== false),
+  'session.capture': (p) => sessions.capture(p.name, p.lines),
+  'session.update': (p) => sessions.update(p.name, p),
+  'workspace.list': () => sessions.workspaceList(),
+  'claude.status': async () => { const c = await claudeInfo(); send({ t: 'info', info: { claude: c } }); return c; },
+  'claude.logout': async () => { await run('claude', ['auth', 'logout'], { allowFail: true }); return refreshInfo(); },
+  'claude.update': async () => {
+    const r = await run('sudo', ['-n', 'npm', 'install', '-g', '@anthropic-ai/claude-code@latest'], { allowFail: true, timeout: 280_000 });
+    await refreshInfo();
+    if (r.code !== 0) throw new Error(r.stderr.split('\n').slice(-5).join('\n'));
+    return 'updated';
+  },
+  'node.refresh': () => refreshInfo(),
+};
+
+async function refreshInfo() {
+  const info = await hostInfo();
+  send({ t: 'info', info });
+  return info;
+}
+
+async function onMessage(msg) {
+  switch (msg.t) {
+    case 'config':
+      await applyConfig(msg.config || {});
+      break;
+    case 'rpc': {
+      const h = handlers[msg.method];
+      try {
+        if (!h) throw new Error(`unknown method ${msg.method}`);
+        const result = await h(msg.params || {});
+        send({ t: 'rpc_res', id: msg.id, ok: true, result });
+      } catch (e) {
+        send({ t: 'rpc_res', id: msg.id, ok: false, error: e.message });
+      }
+      break;
+    }
+    case 'res': {
+      const p = pendingReq.get(msg.id);
+      if (p) { pendingReq.delete(msg.id); msg.ok ? p.resolve(msg.result) : p.reject(new Error(msg.error)); }
+      break;
+    }
+    case 'term_open':
+      openTerm(msg.ch, msg.target, msg.cols, msg.rows).catch((e) => {
+        send({ t: 'term_data', ch: msg.ch, d: `\r\n\x1b[31m[fleet] ${e.message}\x1b[0m\r\n` });
+        send({ t: 'term_exit', ch: msg.ch, reason: e.message });
+      });
+      break;
+    case 'term_in': terms.get(msg.ch)?.write(msg.d); break;
+    case 'term_resize': {
+      const p = terms.get(msg.ch);
+      if (p) try { p.resize(Math.max(20, Math.min(500, msg.cols | 0)), Math.max(5, Math.min(200, msg.rows | 0))); } catch {}
+      break;
+    }
+    case 'term_pause': terms.get(msg.ch)?.pause(); break;
+    case 'term_resume': terms.get(msg.ch)?.resume(); break;
+    case 'term_close': closeTerm(msg.ch); break;
+    case 'revoked':
+      log(`server revoked this node: ${msg.reason}`);
+      try { fs.unlinkSync(CRED_FILE); } catch {}
+      break;
+  }
+}
+
+function request(method, params) {
+  if (!connected) return Promise.reject(new Error('not connected to the fleet server'));
+  const id = Math.random().toString(36).slice(2);
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => { pendingReq.delete(id); reject(new Error('timeout')); }, 30_000);
+    pendingReq.set(id, { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } });
+    send({ t: 'req', id, method, params });
+  });
+}
+
+// ---------- connection loop ----------
+async function connectLoop() {
+  let backoff = 1000;
+  for (;;) {
+    let cred;
+    try {
+      cred = await credentials();
+    } catch (e) {
+      log(e.message);
+      await sleep(e.fatal ? 60_000 : Math.min(backoff *= 2, 30_000));
+      continue;
+    }
+    const url = SERVER.replace(/^http/, 'ws') + '/ws/agent';
+    await new Promise((resolve) => {
+      const sock = new WebSocket(url, { headers: { authorization: `Bearer ${cred.nodeId}:${cred.secret}` }, perMessageDeflate: true, handshakeTimeout: 15_000 });
+      ws = sock;
+      let alive = true;
+      const ping = setInterval(() => {
+        if (!alive) { sock.terminate(); return; }
+        alive = false;
+        try { sock.ping(); } catch {}
+      }, 25_000);
+      sock.on('pong', () => { alive = true; });
+      sock.on('ping', () => { alive = true; });
+      sock.on('open', async () => {
+        connected = true;
+        backoff = 1000;
+        log(`connected to ${SERVER} as ${cred.name}`);
+        try {
+          send({ t: 'hello', info: await hostInfo() });
+          await sessions.refresh();
+          sessions.report(true);
+        } catch (e) { log(`hello failed: ${e.message}`); }
+      });
+      sock.on('message', (data) => {
+        let msg;
+        try { msg = JSON.parse(data.toString()); } catch { return; }
+        onMessage(msg).catch((e) => log(`message error: ${e.message}`));
+      });
+      sock.on('unexpected-response', (req, res) => {
+        log(`server refused connection: HTTP ${res.statusCode}`);
+        if (res.statusCode === 401) { try { fs.unlinkSync(CRED_FILE); } catch {} }
+      });
+      sock.on('error', (e) => log(`ws error: ${e.message}`));
+      sock.on('close', (code) => {
+        clearInterval(ping);
+        if (connected) log(`disconnected (${code})`);
+        connected = false;
+        ws = null;
+        for (const ch of [...terms.keys()]) closeTerm(ch);
+        resolve();
+      });
+    });
+    await sleep(Math.min(backoff *= 2, 30_000));
+  }
+}
+
+// ---------- local API for the `fleet` CLI ----------
+function startLocalApi() {
+  try { fs.unlinkSync(SOCK); } catch {}
+  const server = http.createServer(async (req, res) => {
+    const reply = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    try {
+      let body = '';
+      for await (const c of req) body += c;
+      const p = body ? JSON.parse(body) : {};
+      if (req.url === '/whoami') return reply(200, { node: config.nodeName, session: p.session || null });
+      if (req.url === '/ls') return reply(200, await request('fleet.list', {}));
+      if (req.url === '/send') {
+        let to = String(p.to || '');
+        if (to && !to.includes('/')) to = `${config.nodeName}/${to}`;
+        return reply(200, await request('fleet.send', { to, body: p.body, from: p.from || 'shell' }));
+      }
+      reply(404, { error: 'not found' });
+    } catch (e) {
+      reply(500, { error: e.message });
+    }
+  });
+  server.listen(SOCK, () => fs.chmodSync(SOCK, 0o600));
+}
+
+// ---------- main ----------
+async function main() {
+  log(`claude-fleet agent ${VERSION}; server ${SERVER}; workspace ${WORKSPACE}`);
+  fs.mkdirSync(WORKSPACE, { recursive: true });
+  await applyConfig({});
+  startLocalApi();
+  await sessions.reconcile().catch((e) => log(`reconcile: ${e.message}`));
+  connectLoop();
+
+  setInterval(async () => {
+    if (!connected) return;
+    try { send({ t: 'metrics', m: await collect(WORKSPACE) }); } catch (e) { log(`metrics: ${e.message}`); }
+  }, 5000);
+  setInterval(async () => {
+    try { await sessions.refresh(); sessions.report(); } catch {}
+  }, 2000);
+  setInterval(() => { sessions.reconcile().catch(() => {}); }, 15_000);
+  setInterval(() => { sessions.scanRemoteUrls().then(() => sessions.report()).catch(() => {}); }, 10_000);
+  setInterval(() => { if (connected) refreshInfo().catch(() => {}); }, 10 * 60_000);
+}
+
+process.on('SIGTERM', () => { log('agent stopping (tmux sessions keep running until the container stops)'); process.exit(0); });
+main();

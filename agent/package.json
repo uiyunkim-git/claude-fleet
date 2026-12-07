@@ -1,0 +1,16 @@
+{
+  "name": "claude-fleet-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Worker agent for claude-fleet: manages Claude Code sessions in tmux and streams terminals to the central server",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "node-pty": "1.0.0",
+    "ws": "8.18.3"
+  }
+}

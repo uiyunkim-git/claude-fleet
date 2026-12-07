@@ -1,0 +1,25 @@
+# Control plane + local worker on the Unraid host (which is already on the tailnet).
+# Lives in /mnt/user/appdata/claude-fleet. Secrets go in .env next to this file:
+#   FLEET_ADMIN_PASSWORD=...   (first start only)
+#   FLEET_TS_AUTHKEY=tskey-... (first start only; editable in Settings afterwards)
+#   FLEET_PUBLIC_URL=http://100.66.178.80:7800
+#   TAILSCALE_IP=100.66.178.80
+name: claude-fleet-central
+services:
+  server:
+    image: ghcr.io/uiyunkim-git/claude-fleet-server:latest
+    container_name: claude-fleet-server
+    user: "99:100"
+    environment:
+      FLEET_ADMIN_PASSWORD: ${FLEET_ADMIN_PASSWORD:-}
+      FLEET_TS_AUTHKEY: ${FLEET_TS_AUTHKEY:-}
+      FLEET_PUBLIC_URL: ${FLEET_PUBLIC_URL}
+    volumes:
+      - ./data:/data
+    ports:
+      - "${TAILSCALE_IP}:7800:7800"
+      - "127.0.0.1:7800:7800"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

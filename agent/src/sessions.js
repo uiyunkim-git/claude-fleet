@@ -1,0 +1,278 @@
+// Claude Code sessions live in a dedicated tmux server (-L fleet). Each session
+// is one project folder under the workspace, launched by `fleet-session`, which
+// runs claude with bypassed permissions + Remote Control and resumes (--continue)
+// the folder's last conversation.
+import fs from 'node:fs';
+import path from 'node:path';
+import { run, readJson, writeJsonAtomic, log, claudeProjectDir } from './util.js';
+
+export const TMUX = ['-L', 'fleet', '-f', '/etc/fleet/tmux.conf'];
+const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/;
+const RESERVED = /^_/;
+
+export class Sessions {
+  constructor({ home, workspace, stateDir, getConfig, onChange }) {
+    this.home = home;
+    this.workspace = workspace;
+    this.file = path.join(stateDir, 'sessions.json');
+    this.getConfig = getConfig;
+    this.onChange = onChange;
+    this.registry = readJson(this.file, []);
+    this.live = new Map(); // name -> tmux info
+    this.rcUrls = new Map();
+    this.lastReport = '';
+    this.busy = new Set();
+  }
+
+  save() { writeJsonAtomic(this.file, this.registry, 0o644); }
+  get(name) { return this.registry.find((s) => s.name === name); }
+
+  tmux(args, opts) { return run('tmux', [...TMUX, ...args], opts); }
+
+  folderPath(folder) {
+    const p = path.resolve(this.workspace, folder);
+    if (p !== this.workspace && !p.startsWith(this.workspace + path.sep)) throw new Error('folder must be inside the workspace');
+    return p;
+  }
+
+  // ---------- inspection ----------
+
+  async refresh() {
+    const r = await this.tmux(['list-sessions', '-F', '#{session_name}\t#{session_created}\t#{session_activity}\t#{session_attached}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}'], { allowFail: true });
+    const live = new Map();
+    if (r.code === 0) {
+      for (const line of r.stdout.trim().split('\n').filter(Boolean)) {
+        const [name, created, activity, attached, pid, cmd, dead] = line.split('\t');
+        live.set(name, { created: Number(created) * 1000, activity: Number(activity) * 1000, attached: Number(attached), pid: Number(pid), cmd, dead: dead === '1' });
+      }
+    }
+    this.live = live;
+    return live;
+  }
+
+  list() {
+    const now = Date.now();
+    return this.registry.map((s) => {
+      const l = this.live.get(s.name);
+      let state = 'stopped';
+      if (l) state = now - l.activity < 4000 ? 'working' : 'idle';
+      if (this.busy.has(s.name)) state = 'starting';
+      return {
+        name: s.name,
+        folder: s.folder,
+        desired: s.desired,
+        created: s.created,
+        running: !!l,
+        state,
+        viewers: l?.attached || 0,
+        lastActivity: l?.activity || s.lastActivity || null,
+        startedAt: l?.created || null,
+        remoteUrl: this.rcUrls.get(s.name) || null,
+        model: s.model || null,
+      };
+    });
+  }
+
+  report(force = false) {
+    const list = this.list();
+    const key = JSON.stringify(list.map((s) => [s.name, s.state, s.viewers, s.remoteUrl, s.desired, s.running]));
+    if (force || key !== this.lastReport) {
+      this.lastReport = key;
+      this.onChange(list);
+    }
+  }
+
+  // ---------- lifecycle ----------
+
+  async create({ name, folder, git, start = true, model }) {
+    name = String(name || '').trim();
+    if (!NAME_RE.test(name) || RESERVED.test(name)) throw new Error('name: letters, digits, . _ - (max 48, not starting with _)');
+    if (this.get(name)) throw new Error(`session ${name} already exists`);
+    folder = String(folder || name).trim().replace(/^\/+|\/+$/g, '');
+    const dir = this.folderPath(folder);
+    if (git) {
+      const exists = fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
+      if (exists) throw new Error(`folder ${folder} already exists and is not empty; cannot clone into it`);
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      await run('git', ['clone', '--', String(git), dir], { timeout: 280_000, env: this.sessionEnv() });
+    } else {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    this.registry.push({ name, folder, desired: start ? 'running' : 'stopped', created: Date.now(), model: model || null });
+    this.save();
+    if (start) await this.start(name);
+    this.report(true);
+    return this.list().find((s) => s.name === name);
+  }
+
+  update(name, patch) {
+    const s = this.get(name);
+    if (!s) throw new Error(`no session ${name}`);
+    if ('model' in patch) s.model = patch.model || null;
+    this.save();
+    this.report(true);
+    return true;
+  }
+
+  sessionEnv() {
+    const env = { ...process.env };
+    const file = path.join(this.home, '.fleet', 'env');
+    try {
+      for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+        const m = /^export\s+([A-Z_][A-Z0-9_]*)=(.*)$/.exec(line);
+        if (m) env[m[1]] = m[2].replace(/^'|'$/g, '').replace(/'\\''/g, "'");
+      }
+    } catch {}
+    return env;
+  }
+
+  async start(name) {
+    const s = this.get(name);
+    if (!s) throw new Error(`no session ${name}`);
+    s.desired = 'running';
+    this.save();
+    await this.refresh();
+    if (this.live.has(name)) return true;
+    const dir = this.folderPath(s.folder);
+    fs.mkdirSync(dir, { recursive: true });
+    this.trustFolder(dir);
+    const cfg = this.getConfig();
+    this.busy.add(name);
+    try {
+      await this.tmux([
+        'new-session', '-d', '-s', name, '-c', dir, '-x', '220', '-y', '50',
+        '-e', `FLEET_SESSION=${name}`,
+        '-e', `FLEET_NODE=${cfg.nodeName || ''}`,
+        '-e', `FLEET_MODEL=${s.model || ''}`,
+        '/usr/local/bin/fleet-session',
+      ]);
+    } finally {
+      setTimeout(() => { this.busy.delete(name); this.report(); }, 2500);
+    }
+    log(`started session ${name} in ${dir}`);
+    await this.refresh();
+    this.report(true);
+    return true;
+  }
+
+  async stop(name, { keepDesired = false } = {}) {
+    const s = this.get(name);
+    if (!s) throw new Error(`no session ${name}`);
+    if (!keepDesired) { s.desired = 'stopped'; s.lastActivity = this.live.get(name)?.activity || s.lastActivity; this.save(); }
+    await this.tmux(['kill-session', '-t', `=${name}`], { allowFail: true });
+    this.rcUrls.delete(name);
+    await this.refresh();
+    this.report(true);
+    return true;
+  }
+
+  async restart(name) {
+    await this.stop(name, { keepDesired: true });
+    return this.start(name);
+  }
+
+  async remove(name) {
+    const s = this.get(name);
+    if (!s) throw new Error(`no session ${name}`);
+    await this.tmux(['kill-session', '-t', `=${name}`], { allowFail: true });
+    this.registry = this.registry.filter((x) => x.name !== name);
+    this.save();
+    await this.refresh();
+    this.report(true);
+    return true; // the folder and the conversation history are kept
+  }
+
+  // Paste text into the session (bracketed paste, so multi-line input stays one prompt) and submit it.
+  async send(name, text, enter = true) {
+    if (!this.get(name) && !name.startsWith('_')) throw new Error(`no session ${name}`);
+    await this.refresh();
+    if (!this.live.has(name)) {
+      if (this.get(name)) await this.start(name);
+      await new Promise((r) => setTimeout(r, 6000));
+    }
+    const buf = `fleet-send-${Date.now()}`;
+    await this.tmux(['load-buffer', '-b', buf, '-'], { input: text });
+    await this.tmux(['paste-buffer', '-d', '-p', '-b', buf, '-t', `=${name}:`]);
+    if (enter) {
+      await new Promise((r) => setTimeout(r, 300));
+      await this.tmux(['send-keys', '-t', `=${name}:`, 'Enter']);
+    }
+    return true;
+  }
+
+  async capture(name, lines = 60) {
+    const r = await this.tmux(['capture-pane', '-p', '-J', '-t', `=${name}:`, '-S', `-${Math.min(2000, lines)}`], { allowFail: true });
+    if (r.code !== 0) throw new Error('session is not running');
+    return r.stdout.replace(/\s+$/, '');
+  }
+
+  // Look for the Remote Control link Claude prints, so the UI can deep-link to claude.ai.
+  async scanRemoteUrls() {
+    for (const name of this.live.keys()) {
+      if (name.startsWith('_')) continue;
+      const r = await this.tmux(['capture-pane', '-p', '-J', '-t', `=${name}:`, '-S', '-400'], { allowFail: true });
+      if (r.code !== 0) continue;
+      const all = r.stdout.match(/https:\/\/claude\.ai\/code\/[^\s)'"\]]+/g);
+      if (all?.length) this.rcUrls.set(name, all[all.length - 1]);
+    }
+  }
+
+  // Bring up sessions that should be running (container restart, crash, manual kill).
+  async reconcile() {
+    await this.refresh();
+    for (const s of this.registry) {
+      if (s.desired === 'running' && !this.live.has(s.name) && !this.busy.has(s.name)) {
+        try { await this.start(s.name); } catch (e) { log(`failed to start ${s.name}: ${e.message}`); }
+      }
+    }
+  }
+
+  hasHistory(dir) {
+    try { return fs.readdirSync(claudeProjectDir(this.home, dir)).some((f) => f.endsWith('.jsonl')); } catch { return false; }
+  }
+
+  // Pre-accept the workspace trust dialog and onboarding so sessions start unattended.
+  trustFolder(dir) {
+    const file = path.join(this.home, '.claude.json');
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const j = readJson(file, {});
+        let changed = false;
+        if (!j.hasCompletedOnboarding) { j.hasCompletedOnboarding = true; changed = true; }
+        j.projects = j.projects || {};
+        const p = (j.projects[dir] = j.projects[dir] || {});
+        if (!p.hasTrustDialogAccepted) { p.hasTrustDialogAccepted = true; changed = true; }
+        if (!changed) return;
+        writeJsonAtomic(file, j, 0o600);
+        return;
+      } catch (e) {
+        log(`trustFolder retry: ${e.message}`);
+      }
+    }
+  }
+
+  async workspaceList() {
+    const out = [];
+    let entries = [];
+    try { entries = fs.readdirSync(this.workspace, { withFileTypes: true }); } catch {}
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.')) continue;
+      const dir = path.join(this.workspace, e.name);
+      let mtime = null;
+      try { mtime = fs.statSync(dir).mtimeMs; } catch {}
+      let branch = null;
+      try {
+        const head = fs.readFileSync(path.join(dir, '.git', 'HEAD'), 'utf8').trim();
+        branch = head.startsWith('ref: ') ? head.slice(16) : head.slice(0, 8);
+      } catch {}
+      out.push({
+        folder: e.name,
+        mtime,
+        git: branch,
+        hasHistory: this.hasHistory(dir),
+        session: this.registry.find((s) => s.folder === e.name)?.name || null,
+      });
+    }
+    return out.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+  }
+}

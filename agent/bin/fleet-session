@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Runs inside a tmux pane started by the claude-fleet agent. Keeps Claude Code
+# alive for this project folder: bypassed permissions, Remote Control on, and
+# the folder's previous conversation resumed with --continue.
+set -u
+[ -f "$HOME/.fleet/env" ] && . "$HOME/.fleet/env"
+dir="$PWD"
+proj="$HOME/.claude/projects/$(printf '%s' "$dir" | sed 's/[^a-zA-Z0-9]/-/g')"
+name="${FLEET_SESSION:-$(basename "$dir")}"
+rc_name="${name} @ ${FLEET_NODE:-$(hostname)}"
+printf '\033]2;%s\007' "$name"
+while true; do
+  args=(--dangerously-skip-permissions --remote-control "$rc_name" --name "$name")
+  [ -n "${FLEET_MODEL:-}" ] && args+=(--model "$FLEET_MODEL")
+  if compgen -G "$proj/*.jsonl" >/dev/null; then args+=(--continue); fi
+  # shellcheck disable=SC2086
+  claude "${args[@]}" ${FLEET_CLAUDE_ARGS:-}
+  code=$?
+  printf '\n\033[2m[fleet] claude exited (code %s). Restarting in 5s; press s for a shell instead.\033[0m\n' "$code"
+  if read -r -s -n1 -t 5 key && [ "$key" = s ]; then
+    printf '\033[2m[fleet] shell in %s; exit to restart claude.\033[0m\n' "$dir"
+    bash -l
+  fi
+done

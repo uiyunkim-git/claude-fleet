@@ -1,0 +1,127 @@
+import { h, mount, icon, api, toast } from './lib.js';
+import { store, subscribe, connect, disconnect } from './store.js';
+import * as V from './views.js';
+
+const app = document.getElementById('app');
+let current = null; // { el, update, dispose }
+let shell = null;
+
+const routes = [
+  [/^\/?$/, () => V.overview()],
+  [/^\/sessions$/, () => V.sessions()],
+  [/^\/s\/([^/]+)\/([^/]+)$/, (m) => V.sessionView(m[1], decodeURIComponent(m[2]))],
+  [/^\/nodes$/, () => V.nodes()],
+  [/^\/n\/([^/]+)$/, (m) => V.nodeView(m[1])],
+  [/^\/n\/([^/]+)\/(shell|login)$/, (m) => V.auxTerminal(m[1], m[2])],
+  [/^\/messages$/, () => V.messages()],
+  [/^\/add$/, () => V.addWorker()],
+  [/^\/settings$/, () => V.settings()],
+];
+
+function buildShell() {
+  const navLink = (href, ico, label, countId) => h('a', { href, 'data-nav': href }, icon(ico, 16), label, countId && h('span.count', { id: countId }));
+  const nodesNav = h('div.nav-nodes');
+  const conn = h('span.dot');
+  const connText = h('span', 'Connecting…');
+  const sidebar = h('aside.sidebar',
+    h('div.brand', h('div.brand-mark', icon('terminal', 16)), h('div', 'Claude Fleet', h('small', 'Agent control plane'))),
+    h('nav.nav',
+      navLink('#/', 'grid', 'Overview'),
+      navLink('#/sessions', 'terminal', 'Sessions', 'nav-sessions'),
+      navLink('#/nodes', 'server', 'Nodes', 'nav-nodes'),
+      navLink('#/messages', 'message', 'Messages'),
+      navLink('#/add', 'plus', 'Add worker'),
+      navLink('#/settings', 'settings', 'Settings')),
+    h('div.nav-section', 'Nodes'),
+    nodesNav,
+    h('div.sidebar-foot', conn, connText, h('span.spacer'),
+      h('button.btn.ghost.sm.icon', { title: 'Sign out', onclick: async () => { await api('/logout', { method: 'POST' }).catch(() => {}); disconnect(); location.hash = '#/login'; } }, icon('logout'))));
+  const main = h('main.main');
+  const topbar = h('div.topbar',
+    h('button.btn.ghost.icon', { onclick: () => root.classList.toggle('nav-open'), 'aria-label': 'Menu' }, icon('menu', 18)),
+    h('b', 'Claude Fleet'));
+  const outlet = h('div', { style: { flex: '1', minHeight: '0', display: 'flex', flexDirection: 'column' } });
+  main.append(topbar, outlet);
+  const root = h('div.shell', sidebar, main);
+  root.addEventListener('click', (e) => { if (e.target.closest('a') && innerWidth <= 820) root.classList.remove('nav-open'); });
+
+  const updateNav = () => {
+    const hash = location.hash || '#/';
+    for (const a of sidebar.querySelectorAll('[data-nav]')) {
+      const href = a.getAttribute('data-nav');
+      a.classList.toggle('active', href === '#/' ? hash === '#/' || hash === '#' : hash.startsWith(href) || (href === '#/sessions' && hash.startsWith('#/s/')) || (href === '#/nodes' && hash.startsWith('#/n/')));
+    }
+    const all = store.sessions();
+    const sc = sidebar.querySelector('#nav-sessions');
+    if (sc) sc.textContent = all.length ? `${all.filter((s) => s.running).length}/${all.length}` : '';
+    const nc = sidebar.querySelector('#nav-nodes');
+    if (nc) nc.textContent = store.nodes.length ? `${store.nodes.filter((n) => n.online).length}/${store.nodes.length}` : '';
+    mount(nodesNav, store.nodes.map((n) => h('a.nav-node', {
+      href: `#/n/${n.id}`, class: hash.startsWith(`#/n/${n.id}`) ? 'active' : '',
+    }, h('span.dot', { class: n.online ? 'ok' : '' }), h('span.ellipsis', n.name), h('span.sub', n.sessions.length ? String(n.sessions.length) : ''))),
+    !store.nodes.length && store.loaded ? h('div.faint.small', { style: { padding: '4px 10px' } }, 'No nodes yet') : null);
+    conn.className = `dot ${store.connected ? 'ok' : 'warn'}`;
+    connText.textContent = store.connected ? 'Live' : 'Reconnecting…';
+  };
+  return { root, outlet, updateNav };
+}
+
+async function route() {
+  const path = (location.hash || '#/').slice(1) || '/';
+  if (path === '/login') return showLogin();
+  const me = await fetch('/api/me').then((r) => r.json()).catch(() => ({ authed: false }));
+  if (!me.authed) { location.hash = '#/login'; return; }
+  if (!shell) {
+    shell = buildShell();
+    mount(app, shell.root);
+    connect();
+  }
+  current?.dispose?.();
+  current = null;
+  for (const [re, make] of routes) {
+    const m = re.exec(path);
+    if (m) { current = make(m); break; }
+  }
+  if (!current) current = V.notFound();
+  mount(shell.outlet, current.el);
+  shell.updateNav();
+  current.update?.('state');
+  if (!current.el.classList.contains('term-page')) current.el.scrollTop = 0;
+}
+
+subscribe((kind, data) => {
+  if (!shell) return;
+  shell.updateNav();
+  current?.update?.(kind, data);
+  if (kind === 'event' && data.level === 'warn') toast(data.text, 'err');
+});
+
+async function showLogin() {
+  current?.dispose?.();
+  current = null;
+  if (shell) { disconnect(); shell = null; }
+  const me = await fetch('/api/me').then((r) => r.json()).catch(() => ({}));
+  if (me.authed) { location.hash = '#/'; return; }
+  const setup = me.setup;
+  const pw = h('input.input', { type: 'password', autocomplete: setup ? 'new-password' : 'current-password', placeholder: setup ? 'Choose an admin password (10+ chars)' : 'Admin password', required: true });
+  const err = h('div.small', { style: { color: 'var(--err)', minHeight: '20px', marginTop: '8px' } });
+  const btn = h('button.btn.primary', { type: 'submit', style: { width: '100%', marginTop: '6px' } }, setup ? 'Create admin password' : 'Sign in');
+  const form = h('form', {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      err.textContent = '';
+      btn.disabled = true;
+      try {
+        await api(setup ? '/setup' : '/login', { method: 'POST', body: { password: pw.value } });
+        location.hash = '#/';
+      } catch (e2) { err.textContent = e2.message; pw.select(); } finally { btn.disabled = false; }
+    },
+  }, h('div.field', h('label', 'Password'), pw), err, btn);
+  mount(app, h('div.auth-wrap', h('div.card.auth-card',
+    h('div.brand', h('div.brand-mark', icon('terminal', 16)), h('div', 'Claude Fleet', h('small', setup ? 'First-time setup' : 'Sign in to the control plane'))),
+    form)));
+  setTimeout(() => pw.focus(), 20);
+}
+
+addEventListener('hashchange', route);
+route();

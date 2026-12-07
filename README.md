@@ -1,0 +1,61 @@
+# Claude Fleet
+
+A self-hosted control plane for running many [Claude Code](https://claude.com/claude-code) sessions across many machines.
+
+- **One web UI** for every node and session: live terminals (xterm.js over WebSocket), GPU/CPU/memory, start/stop/restart, new sessions from empty folders, existing folders or git clones.
+- **One-line workers.** `curl … | sudo bash` on any Linux box installs Docker (and the NVIDIA Container Toolkit if there's a GPU), joins your Tailscale tailnet, pulls the agent image and enrolls with the control plane.
+- **Sessions that don't die.** Each project folder runs one Claude Code session in tmux inside the worker container, with `--dangerously-skip-permissions`, **Remote Control** on (so it also shows up in claude.ai/code and the Claude app), and `--continue` so the folder's conversation resumes after restarts, crashes and reboots.
+- **Sessions talk to each other.** All sessions on a node run as the same user in the same container, so Claude Code's own local session messaging works. Across nodes, the `fleet` CLI in every container relays messages through the control plane: `fleet ls`, `fleet send gpu-box/trainer "…"`.
+
+```
+ browser ──https/wss──▶ control plane (server/) ◀──wss over Tailscale── agent container (agent/) on each worker
+                          SQLite, auth, relay                            tmux ▸ claude --remote-control --continue …
+```
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `server/` | Control plane: Express + `ws`, SQLite, static SPA in `server/public` |
+| `agent/` | Worker image: Ubuntu 24.04, Node 22, Python, uv, gh, build tools, Claude Code, the agent daemon, `fleet` CLI |
+| `install.sh` | One-line worker installer |
+| `deploy/unraid/` | Compose file for the control plane on Unraid |
+| `.github/workflows/images.yml` | Builds `ghcr.io/<owner>/claude-fleet-server` and `claude-fleet-agent` |
+
+## Running the control plane
+
+```sh
+mkdir -p /srv/claude-fleet && cd /srv/claude-fleet
+cp deploy/unraid/docker-compose.yml .
+cat > .env <<EOF
+FLEET_ADMIN_PASSWORD=change-me-please
+FLEET_TS_AUTHKEY=tskey-auth-...        # used in worker install commands
+FLEET_PUBLIC_URL=http://100.x.y.z:7800 # how workers reach this server over Tailscale
+TAILSCALE_IP=100.x.y.z
+EOF
+docker compose up -d
+```
+
+The UI binds only to the Tailscale IP and localhost. Put it behind a reverse proxy with HTTPS if you expose it further; set `FLEET_SECURE_COOKIE=1` then.
+
+## Adding a worker
+
+Open **Add worker** in the UI, pick an enrollment token and copy the command. It looks like:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/uiyunkim-git/claude-fleet/main/install.sh \
+  | sudo bash -s -- --server http://100.x.y.z:7800 --token fe_… --ts-authkey tskey-auth-…
+```
+
+Then open the node in the UI and click **Sign in to Claude** to log in with your subscription. Every session on that node shares the login.
+
+On the worker, `fleet-worker status|logs|update|shell|uninstall` manages the install (`/opt/claude-fleet`, or `/mnt/user/appdata/claude-fleet-worker` on Unraid).
+
+### Networking
+
+- If the host is already on the tailnet and can reach the server, the agent uses host networking.
+- Otherwise a `tailscale/tailscale` sidecar container joins the tailnet as `fleet-<name>` and the agent shares its network namespace. Only outbound connections are needed: the agent dials the control plane.
+
+## Security model
+
+Sessions run with permissions bypassed and passwordless sudo **inside the container**. The container sees only `/workspace` (the host folder you chose), its own home volume and the GPUs. Treat anyone with the admin password as having a shell on every worker. Enrollment tokens can be revoked; removing a node revokes its credentials.

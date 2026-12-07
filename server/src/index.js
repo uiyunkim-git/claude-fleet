@@ -1,0 +1,309 @@
+import express from 'express';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { openDb } from './db.js';
+import { createAuth, hashPassword, verifyPassword, parseCookies, COOKIE, randomToken, sha256 } from './auth.js';
+import { Hub } from './hub.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+
+const PORT = Number(process.env.PORT || 7800);
+const HOST = process.env.HOST || '0.0.0.0';
+const DATA_DIR = process.env.FLEET_DATA || path.join(ROOT, 'data');
+const SECURE_COOKIE = process.env.FLEET_SECURE_COOKIE === '1';
+
+const log = (...a) => console.log(new Date().toISOString(), ...a);
+const db = openDb(DATA_DIR);
+const auth = createAuth(db);
+const hub = new Hub(db, log);
+
+// ---------- first-run defaults (env only seeds values that are not set yet) ----------
+const seed = (key, env) => { if (process.env[env] && db.get(key) === null) db.set(key, process.env[env]); };
+seed('ts_authkey', 'FLEET_TS_AUTHKEY');
+seed('public_url', 'FLEET_PUBLIC_URL');
+seed('repo', 'FLEET_REPO');
+seed('repo_branch', 'FLEET_REPO_BRANCH');
+seed('agent_image', 'FLEET_AGENT_IMAGE');
+if (process.env.FLEET_ADMIN_PASSWORD && !db.get('admin_password')) {
+  db.set('admin_password', hashPassword(process.env.FLEET_ADMIN_PASSWORD));
+  log('admin password initialised from FLEET_ADMIN_PASSWORD');
+}
+
+const settingsDefaults = () => ({
+  public_url: db.get('public_url', `http://localhost:${PORT}`),
+  repo: db.get('repo', 'uiyunkim-git/claude-fleet'),
+  repo_branch: db.get('repo_branch', 'main'),
+  agent_image: db.get('agent_image', 'ghcr.io/uiyunkim-git/claude-fleet-agent:latest'),
+});
+
+// ---------- app ----------
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 'loopback');
+app.use(express.json({ limit: '1mb' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('X-Frame-Options', 'DENY');
+  next();
+});
+
+const isAuthed = (req) => auth.check(parseCookies(req.headers.cookie)[COOKIE]);
+const requireAuth = (req, res, next) => {
+  if (!isAuthed(req)) return res.status(401).json({ error: 'not signed in' });
+  // CSRF guard for state-changing calls: browsers can't send this header cross-site without CORS.
+  if (req.method !== 'GET' && req.headers['x-fleet'] !== '1') return res.status(403).json({ error: 'missing x-fleet header' });
+  next();
+};
+const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => {
+  res.status(e.status || 500).json({ error: e.message });
+});
+
+app.get('/healthz', (req, res) => res.json({ ok: true, version: VERSION }));
+
+// Install script mirror (the canonical copy lives in the GitHub repo).
+app.get('/install.sh', (req, res) => {
+  const p = path.join(ROOT, 'install.sh');
+  if (!fs.existsSync(p)) return res.status(404).send('# install.sh not bundled\n');
+  res.type('text/x-shellscript').send(fs.readFileSync(p));
+});
+
+// ----- auth -----
+app.get('/api/me', (req, res) => {
+  res.json({ authed: isAuthed(req), setup: !db.get('admin_password'), version: VERSION });
+});
+
+app.post('/api/setup', (req, res) => {
+  if (db.get('admin_password')) return res.status(409).json({ error: 'already set up' });
+  const pw = String(req.body?.password || '');
+  if (pw.length < 10) return res.status(400).json({ error: 'password must be at least 10 characters' });
+  db.set('admin_password', hashPassword(pw));
+  const token = auth.issue(req.headers['user-agent']);
+  res.setHeader('Set-Cookie', auth.cookie(token, SECURE_COOKIE));
+  res.json({ ok: true });
+});
+
+app.post('/api/login', (req, res) => {
+  const ip = req.ip;
+  const gate = auth.login(ip);
+  if (!gate.ok) return res.status(429).json({ error: `too many attempts, retry in ${gate.retryAfter}s` });
+  if (!verifyPassword(String(req.body?.password || ''), db.get('admin_password'))) {
+    auth.failed(ip);
+    db.event('warn', null, `failed sign-in from ${ip}`);
+    return res.status(401).json({ error: 'wrong password' });
+  }
+  auth.succeeded(ip);
+  const token = auth.issue(req.headers['user-agent']);
+  res.setHeader('Set-Cookie', auth.cookie(token, SECURE_COOKIE));
+  res.json({ ok: true });
+});
+
+app.post('/api/logout', (req, res) => {
+  auth.revoke(parseCookies(req.headers.cookie)[COOKIE]);
+  res.setHeader('Set-Cookie', auth.clearCookie());
+  res.json({ ok: true });
+});
+
+// ----- agent enrollment (authenticated by an enrollment token) -----
+const enrollLimiter = new Map();
+app.post('/api/agent/enroll', (req, res) => {
+  const ip = req.ip;
+  const n = (enrollLimiter.get(ip) || 0) + 1;
+  enrollLimiter.set(ip, n);
+  setTimeout(() => enrollLimiter.set(ip, Math.max(0, (enrollLimiter.get(ip) || 1) - 1)), 60_000).unref();
+  if (n > 20) return res.status(429).json({ error: 'slow down' });
+
+  const token = String(req.body?.token || '');
+  const row = db.raw.prepare('SELECT * FROM enroll_tokens WHERE token = ?').get(token);
+  if (!row || row.revoked || (row.expires && row.expires < Date.now())) {
+    db.event('warn', null, `rejected enrollment from ${ip}`);
+    return res.status(401).json({ error: 'invalid or expired enrollment token' });
+  }
+  let name = String(req.body?.name || req.body?.hostname || 'worker').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'worker';
+  const taken = new Set(db.raw.prepare('SELECT name FROM nodes').all().map((r) => r.name));
+  if (taken.has(name)) { let i = 2; while (taken.has(`${name}-${i}`)) i++; name = `${name}-${i}`; }
+  const id = crypto.randomUUID();
+  const secret = randomToken(32);
+  db.raw.prepare('INSERT INTO nodes(id, name, secret_hash, created, enrolled_with) VALUES(?, ?, ?, ?, ?)')
+    .run(id, name, sha256(secret), Date.now(), row.id);
+  db.raw.prepare('UPDATE enroll_tokens SET uses = uses + 1 WHERE id = ?').run(row.id);
+  db.event('info', id, `node ${name} enrolled from ${ip} using token "${row.name}"`);
+  hub.pushState();
+  res.json({ nodeId: id, secret, name });
+});
+
+// ----- everything below needs a signed-in admin -----
+const api = express.Router();
+api.use(requireAuth);
+
+api.get('/nodes', (req, res) => res.json(hub.snapshot()));
+
+api.patch('/nodes/:id', wrap((req, res) => {
+  const name = String(req.body?.name || '').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  if (!name) throw Object.assign(new Error('invalid name'), { status: 400 });
+  if (db.raw.prepare('SELECT 1 FROM nodes WHERE name = ? AND id != ?').get(name, req.params.id)) {
+    throw Object.assign(new Error('name already in use'), { status: 409 });
+  }
+  db.raw.prepare('UPDATE nodes SET name = ? WHERE id = ?').run(name, req.params.id);
+  hub.sendConfig(req.params.id);
+  hub.pushState();
+  res.json({ ok: true });
+}));
+
+api.delete('/nodes/:id', wrap((req, res) => {
+  const row = db.raw.prepare('SELECT * FROM nodes WHERE id = ?').get(req.params.id);
+  if (!row) throw Object.assign(new Error('no such node'), { status: 404 });
+  hub.disconnectNode(row.id, 'node removed from fleet');
+  db.raw.prepare('DELETE FROM nodes WHERE id = ?').run(row.id);
+  db.event('warn', null, `node ${row.name} removed`);
+  hub.pushState();
+  res.json({ ok: true });
+}));
+
+const RPC_ALLOWED = new Set([
+  'session.create', 'session.start', 'session.stop', 'session.restart', 'session.remove',
+  'session.send', 'session.capture', 'session.update',
+  'workspace.list', 'claude.status', 'claude.logout', 'node.refresh', 'claude.update',
+]);
+api.post('/nodes/:id/rpc', wrap(async (req, res) => {
+  const { method, params } = req.body || {};
+  if (!RPC_ALLOWED.has(method)) throw Object.assign(new Error('method not allowed'), { status: 400 });
+  const timeout = method === 'session.create' || method === 'claude.update' ? 300_000 : 30_000;
+  const result = await hub.rpc(req.params.id, method, params || {}, timeout);
+  res.json({ ok: true, result });
+}));
+
+// enrollment tokens
+api.get('/enroll-tokens', (req, res) => {
+  res.json(db.raw.prepare('SELECT * FROM enroll_tokens WHERE revoked = 0 ORDER BY created DESC').all());
+});
+api.post('/enroll-tokens', wrap((req, res) => {
+  const name = String(req.body?.name || 'default').slice(0, 60);
+  const days = Number(req.body?.expiresDays || 0);
+  const row = {
+    id: crypto.randomUUID(), name, token: `fe_${randomToken(24)}`, created: Date.now(),
+    expires: days > 0 ? Date.now() + days * 86400_000 : null,
+  };
+  db.raw.prepare('INSERT INTO enroll_tokens(id, name, token, created, expires) VALUES(?, ?, ?, ?, ?)')
+    .run(row.id, row.name, row.token, row.created, row.expires);
+  res.json(row);
+}));
+api.delete('/enroll-tokens/:id', (req, res) => {
+  db.raw.prepare('UPDATE enroll_tokens SET revoked = 1 WHERE id = ?').run(req.params.id);
+  res.json({ ok: true });
+});
+
+api.get('/install-command', wrap((req, res) => {
+  const tok = db.raw.prepare('SELECT * FROM enroll_tokens WHERE id = ? AND revoked = 0').get(String(req.query.token || ''));
+  if (!tok) throw Object.assign(new Error('pick a valid enrollment token'), { status: 400 });
+  const s = settingsDefaults();
+  const tsKey = db.get('ts_authkey', '');
+  const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+  const args = [`--server ${q(s.public_url)}`, `--token ${q(tok.token)}`];
+  if (tsKey) args.push(`--ts-authkey ${q(tsKey)}`);
+  const extra = [];
+  if (req.query.workspace) extra.push(`--workspace ${q(req.query.workspace)}`);
+  if (req.query.name) extra.push(`--name ${q(req.query.name)}`);
+  if (req.query.gpu === 'none') extra.push('--no-gpu');
+  const all = [...args, ...extra].join(' ');
+  const github = `curl -fsSL https://raw.githubusercontent.com/${s.repo}/${s.repo_branch}/install.sh | sudo bash -s -- ${all}`;
+  const direct = `curl -fsSL ${s.public_url.replace(/\/$/, '')}/install.sh | sudo bash -s -- ${all}`;
+  res.json({ github, direct, tsKeySet: !!tsKey });
+}));
+
+// settings
+const PUBLIC_SETTINGS = ['public_url', 'repo', 'repo_branch', 'agent_image', 'git_name', 'git_email', 'claude_extra_args', 'fleet_claude_md'];
+const SECRET_SETTINGS = ['ts_authkey', 'github_token_sessions'];
+const mask = (v) => (v ? `${v.slice(0, 8)}…${v.slice(-4)}` : '');
+api.get('/settings', (req, res) => {
+  const out = { ...settingsDefaults() };
+  for (const k of PUBLIC_SETTINGS) if (db.get(k) !== null) out[k] = db.get(k);
+  for (const k of SECRET_SETTINGS) out[k] = { set: !!db.get(k), preview: mask(db.get(k, '')) };
+  res.json(out);
+});
+api.put('/settings', wrap((req, res) => {
+  const body = req.body || {};
+  for (const k of PUBLIC_SETTINGS) {
+    if (k in body) db.set(k, String(body[k] ?? '').trim() || null);
+  }
+  for (const k of SECRET_SETTINGS) {
+    if (k in body && body[k] !== undefined) db.set(k, String(body[k] ?? '').trim() || null);
+  }
+  hub.broadcastConfig();
+  db.event('info', null, `settings updated (${Object.keys(body).join(', ')})`);
+  res.json({ ok: true });
+}));
+api.post('/password', wrap((req, res) => {
+  const { current, next } = req.body || {};
+  if (!verifyPassword(String(current || ''), db.get('admin_password'))) throw Object.assign(new Error('current password is wrong'), { status: 400 });
+  if (String(next || '').length < 10) throw Object.assign(new Error('new password must be at least 10 characters'), { status: 400 });
+  db.set('admin_password', hashPassword(String(next)));
+  auth.revokeAll();
+  const token = auth.issue(req.headers['user-agent']);
+  res.setHeader('Set-Cookie', auth.cookie(token, SECURE_COOKIE));
+  res.json({ ok: true });
+}));
+
+// messages & events
+api.get('/messages', (req, res) => {
+  res.json(db.raw.prepare('SELECT * FROM messages ORDER BY id DESC LIMIT ?').all(Math.min(500, Number(req.query.limit) || 200)));
+});
+api.post('/messages', wrap(async (req, res) => {
+  const msg = await hub.sendMessage('web/admin', req.body?.to, req.body?.body);
+  res.json(msg);
+}));
+api.get('/events', (req, res) => {
+  res.json(db.raw.prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(Math.min(1000, Number(req.query.limit) || 200)));
+});
+
+app.use('/api', api);
+
+// ----- static frontend -----
+const nm = path.join(ROOT, 'node_modules');
+app.use('/vendor/xterm', express.static(path.join(nm, '@xterm/xterm'), { maxAge: '7d' }));
+app.use('/vendor/addon-fit', express.static(path.join(nm, '@xterm/addon-fit'), { maxAge: '7d' }));
+app.use('/vendor/addon-web-links', express.static(path.join(nm, '@xterm/addon-web-links'), { maxAge: '7d' }));
+app.use('/vendor/addon-webgl', express.static(path.join(nm, '@xterm/addon-webgl'), { maxAge: '7d' }));
+app.use('/vendor/addon-unicode11', express.static(path.join(nm, '@xterm/addon-unicode11'), { maxAge: '7d' }));
+app.use(express.static(path.join(ROOT, 'public'), { index: false, maxAge: 0 }));
+app.get(/^\/(?!api|ws|vendor).*/, (req, res) => res.sendFile(path.join(ROOT, 'public', 'index.html')));
+
+// ---------- websockets ----------
+const server = http.createServer(app);
+const wssUi = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+const wssAgent = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, perMessageDeflate: true });
+
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, 'http://x');
+  const reject = (code, text) => {
+    socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+  };
+  if (url.pathname === '/ws/ui') {
+    if (!isAuthed(req)) return reject(401, 'Unauthorized');
+    const origin = req.headers.origin;
+    if (origin && new URL(origin).host !== req.headers.host) return reject(403, 'Forbidden');
+    wssUi.handleUpgrade(req, socket, head, (ws) => hub.attachUi(ws));
+  } else if (url.pathname === '/ws/agent') {
+    const row = hub.authenticateAgent(req.headers.authorization);
+    if (!row) return reject(401, 'Unauthorized');
+    const remote = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
+    wssAgent.handleUpgrade(req, socket, head, (ws) => hub.attachAgent(ws, row, remote));
+  } else {
+    reject(404, 'Not Found');
+  }
+});
+
+setInterval(() => hub.heartbeat(), 20_000).unref();
+
+server.listen(PORT, HOST, () => log(`claude-fleet server ${VERSION} listening on ${HOST}:${PORT}, data in ${DATA_DIR}`));
+
+const shutdown = () => { log('shutting down'); server.close(); db.raw.close(); process.exit(0); };
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
