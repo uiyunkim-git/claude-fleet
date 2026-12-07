@@ -70,6 +70,10 @@ if [ -z "$BASE" ]; then
   if [ "$IS_UNRAID" = 1 ]; then BASE=/mnt/user/appdata/claude-fleet-worker; else BASE=/opt/claude-fleet; fi
 fi
 WORKSPACE="${WORKSPACE:-$BASE/workspace}"
+# Unraid's ~/.docker lives on the read-only flash drive; buildx needs a writable one.
+if [ "$IS_UNRAID" = 1 ] && [ -z "${DOCKER_CONFIG:-}" ]; then
+  export DOCKER_CONFIG="$BASE/.docker"; mkdir -p "$DOCKER_CONFIG"
+fi
 HOSTNAME_S="$(hostname -s 2>/dev/null || hostname)"
 NAME="${NAME:-$HOSTNAME_S}"
 NAME="$(printf '%s' "$NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//' | cut -c1-40)"
