@@ -4,6 +4,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/uiyunkim-git/claude-fleet/main/install.sh \
 #     | sudo bash -s -- --server http://100.x.y.z:7800 --token fe_xxx [--ts-authkey tskey-auth-xxx]
 #
+# No sudo, only Docker access (docker group)? Pipe into plain "bash -s --" instead: it installs
+# into ~/claude-fleet and skips what needs root (installing Docker or the NVIDIA toolkit).
+#
 # Installs Docker (if missing) and the NVIDIA Container Toolkit (if a GPU is present),
 # joins the Tailscale tailnet (sidecar container, unless the host is already on it),
 # and starts the claude-fleet agent container, which enrolls with the control plane.
@@ -36,10 +39,14 @@ Optional:
   --workspace DIR      host folder mounted as /workspace (default: <install dir>/workspace)
   --no-gpu             don't attach GPUs
   --network MODE       auto | host | sidecar  (default auto: host if this machine is on the tailnet)
-  --dir DIR            install dir (default /opt/claude-fleet, Unraid: /mnt/user/appdata/claude-fleet-worker)
+  --dir DIR            install dir (default /opt/claude-fleet, Unraid: /mnt/user/appdata/claude-fleet-worker,
+                       without root: ~/claude-fleet)
   --image IMAGE        agent image (default $IMAGE)
   --build              build the agent image from source instead of pulling it
   --no-host-docker     don't give sessions the host's Docker daemon
+
+Without root (no sudo) it works if this user can use Docker (docker group): Docker,
+Compose and, for GPUs, the NVIDIA Container Toolkit must already be installed.
 EOF
 }
 
@@ -61,15 +68,20 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ "$(id -u)" = 0 ] || die "run as root (pipe into: sudo bash -s -- ...)"
 [ "$(uname -s)" = Linux ] || die "workers must run Linux"
+ROOT=0; [ "$(id -u)" = 0 ] && ROOT=1
+if [ "$ROOT" = 0 ]; then
+  command -v docker >/dev/null || die "Docker is not installed. Install it as root, or run this with sudo"
+  docker info >/dev/null 2>&1 || die "this user can't use Docker. Add it to the docker group (then log in again), or run this with sudo"
+fi
 [ -n "$SERVER" ] || { usage; die "--server is required"; }
 [ -n "$TOKEN" ] || { usage; die "--token is required"; }
 command -v curl >/dev/null || die "curl is required"
 
 IS_UNRAID=0; [ -f /etc/unraid-version ] && IS_UNRAID=1
 if [ -z "$BASE" ]; then
-  if [ "$IS_UNRAID" = 1 ]; then BASE=/mnt/user/appdata/claude-fleet-worker; else BASE=/opt/claude-fleet; fi
+  if [ "$ROOT" = 0 ]; then BASE="$HOME/claude-fleet"
+  elif [ "$IS_UNRAID" = 1 ]; then BASE=/mnt/user/appdata/claude-fleet-worker; else BASE=/opt/claude-fleet; fi
 fi
 WORKSPACE="${WORKSPACE:-$BASE/workspace}"
 # Unraid's ~/.docker lives on the read-only flash drive; buildx needs a writable one.
@@ -103,11 +115,15 @@ if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
 elif command -v docker-compose >/dev/null; then COMPOSE=(docker-compose)
 else
   say "Installing the Docker Compose plugin"
-  pkg_install docker-compose-plugin >/dev/null 2>&1 || {
+  if [ "$ROOT" = 0 ]; then
+    mkdir -p "$HOME/.docker/cli-plugins"
+    curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o "$HOME/.docker/cli-plugins/docker-compose"
+    chmod +x "$HOME/.docker/cli-plugins/docker-compose"
+  else pkg_install docker-compose-plugin >/dev/null 2>&1 || {
     mkdir -p /usr/local/lib/docker/cli-plugins
     curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" -o /usr/local/lib/docker/cli-plugins/docker-compose
     chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
-  }
+  }; fi
   COMPOSE=(docker compose)
 fi
 ok "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
@@ -118,6 +134,8 @@ if [ "$GPU" != none ] && command -v nvidia-smi >/dev/null && nvidia-smi -L >/dev
   GPU_COUNT=$(nvidia-smi -L | wc -l)
   if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
     GPU_MODE=runtime
+  elif [ "$ROOT" = 0 ]; then
+    warn "the NVIDIA Container Toolkit isn't set up for Docker, and installing it needs root"
   else
     say "Installing the NVIDIA Container Toolkit"
     if command -v apt-get >/dev/null; then
@@ -153,7 +171,8 @@ if [ "$NET" = auto ]; then
   if host_on_tailnet && server_reachable; then NET=host; else NET=sidecar; fi
 fi
 if [ "$NET" = sidecar ]; then
-  [ -n "$TS_KEY" ] || [ -f "$BASE/tailscale/tailscaled.state" ] || die "this host is not on the tailnet; pass --ts-authkey"
+  # (without root, an existing state dir is owned by the Tailscale container and unreadable: treat it as joined)
+  [ -n "$TS_KEY" ] || [ -f "$BASE/tailscale/tailscaled.state" ] || { [ -d "$BASE/tailscale" ] && ! [ -r "$BASE/tailscale" ]; } || die "this host is not on the tailnet; pass --ts-authkey"
   [ -c /dev/net/tun ] || { modprobe tun 2>/dev/null || true; }
   [ -c /dev/net/tun ] || die "/dev/net/tun is missing; the Tailscale sidecar needs it"
   ok "Network: Tailscale sidecar container (fleet-$NAME)"
@@ -165,6 +184,8 @@ fi
 mkdir -p "$BASE/agent" "$BASE/home" "$BASE/tailscale" "$WORKSPACE"
 if [ -n "$(ls -A "$WORKSPACE" 2>/dev/null)" ]; then
   PUID=$(stat -c %u "$WORKSPACE"); PGID=$(stat -c %g "$WORKSPACE")
+elif [ "$ROOT" = 0 ]; then
+  PUID=$(id -u); PGID=$(id -g)
 elif [ -n "${SUDO_UID:-}" ] && [ "${SUDO_UID}" != 0 ]; then
   PUID=$SUDO_UID; PGID=${SUDO_GID:-$SUDO_UID}
 elif [ "$IS_UNRAID" = 1 ]; then
@@ -173,7 +194,7 @@ else
   PUID=1000; PGID=1000
 fi
 [ "$PUID" = 0 ] && { PUID=1000; PGID=1000; }
-chown "$PUID:$PGID" "$WORKSPACE"
+[ "$ROOT" = 1 ] && chown "$PUID:$PGID" "$WORKSPACE"
 chmod 700 "$BASE/agent"
 rm -f "$BASE/agent/revoked.json"   # re-installing re-joins a node that was removed in the UI
 
@@ -305,7 +326,8 @@ fi
 # ---------------------------------------------------------------- helper CLI
 HELPER=/usr/local/bin/fleet-worker
 # Some hosts have no /usr/local/bin (or a read-only /usr); the helper is a convenience, never fatal.
-if ! mkdir -p /usr/local/bin 2>/dev/null || ! [ -w /usr/local/bin ]; then HELPER="$BASE/fleet-worker"; fi
+if [ "$ROOT" = 0 ]; then mkdir -p "$HOME/.local/bin" && HELPER="$HOME/.local/bin/fleet-worker"
+elif ! mkdir -p /usr/local/bin 2>/dev/null || ! [ -w /usr/local/bin ]; then HELPER="$BASE/fleet-worker"; fi
 cat > "$HELPER" <<EOF
 #!/usr/bin/env bash
 # claude-fleet worker helper (installed by install.sh)
@@ -322,14 +344,16 @@ case "\${1:-status}" in
   shell)   docker exec -it -u dev -w /workspace claude-fleet-agent bash -l ;;
   uninstall)
     \$C down
-    [ "\${2:-}" = --purge ] && rm -rf "$BASE/agent" "$BASE/home" "$BASE/tailscale" "$BASE/.env" "$BASE/docker-compose.yml"
+    # Some of these are owned by root inside the containers; remove them through Docker if we can't.
+    [ "\${2:-}" = --purge ] && { rm -rf "$BASE/agent" "$BASE/home" "$BASE/tailscale" 2>/dev/null || docker run --rm -v "$BASE:/b" --entrypoint rm "$IMAGE" -rf /b/agent /b/home /b/tailscale; rm -f "$BASE/.env" "$BASE/docker-compose.yml"; }
     rm -f "$HELPER"
     echo "removed containers$( [ "\${2:-}" = --purge ] && echo ' and config'). Workspace kept at $WORKSPACE" ;;
   *) echo "usage: fleet-worker {status|logs|restart|update|stop|start|shell|uninstall [--purge]}" ;;
 esac
 EOF
 chmod +x "$HELPER" 2>/dev/null || true
-[ "$HELPER" = /usr/local/bin/fleet-worker ] || warn "helper installed at $HELPER (no writable /usr/local/bin)"
+if [ "$ROOT" = 0 ]; then case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) warn "helper installed at $HELPER (~/.local/bin is not on PATH yet)" ;; esac
+elif [ "$HELPER" != /usr/local/bin/fleet-worker ]; then warn "helper installed at $HELPER (no writable /usr/local/bin)"; fi
 
 # ---------------------------------------------------------------- start
 say "Starting containers"

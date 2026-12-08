@@ -47,9 +47,11 @@ curl -fsSL https://raw.githubusercontent.com/uiyunkim-git/claude-fleet/main/inst
   | sudo bash -s -- --server http://100.x.y.z:7800 --token fe_… --ts-authkey tskey-auth-…
 ```
 
+No sudo but Docker access (docker group)? Pipe into `bash -s --` instead of `sudo bash -s --`: it installs into `~/claude-fleet` and expects Docker (and, for GPUs, the NVIDIA Container Toolkit) to be set up already.
+
 Then open the node in the UI and click **Sign in to Claude** to log in with your subscription. Every session on that node shares the login.
 
-On the worker, `fleet-worker status|logs|update|shell|uninstall` manages the install (`/opt/claude-fleet`, or `/mnt/user/appdata/claude-fleet-worker` on Unraid).
+On the worker, `fleet-worker status|logs|update|shell|uninstall` manages the install (`/opt/claude-fleet`, `/mnt/user/appdata/claude-fleet-worker` on Unraid, or `~/claude-fleet` without sudo).
 
 ### Networking
 

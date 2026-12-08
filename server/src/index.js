@@ -244,7 +244,9 @@ api.get('/install-command', wrap((req, res) => {
   const all = [...args, ...extra].join(' ');
   const github = `curl -fsSL https://raw.githubusercontent.com/${s.repo}/${s.repo_branch}/install.sh | sudo bash -s -- ${all}`;
   const direct = `curl -fsSL ${s.public_url.replace(/\/$/, '')}/install.sh | sudo bash -s -- ${all}`;
-  res.json({ github, direct, tsKeySet: !!tsKey });
+  // Hosts where the user has Docker access (docker group) but no sudo.
+  const nosudo = { github: github.replace('| sudo bash', '| bash'), direct: direct.replace('| sudo bash', '| bash') };
+  res.json({ github, direct, nosudo, tsKeySet: !!tsKey });
 }));
 
 // settings

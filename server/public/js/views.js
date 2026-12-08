@@ -621,6 +621,12 @@ export function addWorker() {
         box(r.github),
         h('details', { style: { marginTop: '10px' } }, h('summary.faint.small', { style: { cursor: 'pointer' } }, 'Machine already on the tailnet but without GitHub access? Install from this server instead'),
           h('div', { style: { marginTop: '8px' } }, box(r.direct))),
+        h('details', { style: { marginTop: '10px' } }, h('summary.faint.small', { style: { cursor: 'pointer' } }, 'No sudo, only Docker access (docker group)? Use this instead'),
+          h('div', { style: { marginTop: '8px' } },
+            h('p.faint.small', 'Installs into ~/claude-fleet. Docker, Docker Compose and, for GPUs, the NVIDIA Container Toolkit must already be set up, since installing them needs root.'),
+            box(r.nosudo.github),
+            h('p.faint.small', { style: { marginTop: '8px' } }, 'Without GitHub access:'),
+            box(r.nosudo.direct))),
         h('p.faint.small', 'The command contains your enrollment token and Tailscale auth key. Treat it like a password.'));
     } catch (e) { mount(cmdBox, h('p', { style: { color: 'var(--err)' } }, e.message)); }
   };

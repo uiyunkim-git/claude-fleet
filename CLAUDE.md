@@ -21,7 +21,7 @@ secrets, people) live in `CLAUDE.local.md`, which is gitignored.
 | `agent/src/sessions.js` | Session lifecycle in tmux (`tmux -L fleet`), workspace folders, GitHub repo create/clone, session status from `claude agents --json`, startup-dialog guard |
 | `agent/bin/fleet` | CLI inside sessions: `new`, `start`, `stop` (sessions on any node, via the hub's `fleet.session` request), `update`, `server-update` |
 | `agent/bin/fleet-session` | Launches `claude --dangerously-skip-permissions --remote-control ... [--continue]` |
-| `install.sh` | Worker installer: writes `.env` + `docker-compose.yml` into the install dir, Tailscale sidecar or host network, GPU, host Docker. Also installs the `fleet-worker` helper |
+| `install.sh` | Worker installer: writes `.env` + `docker-compose.yml` into the install dir, Tailscale sidecar or host network, GPU, host Docker. Also installs the `fleet-worker` helper. Without root (docker group only) it installs into `~/claude-fleet` and skips installing Docker/NVIDIA toolkit |
 | `deploy/unraid/docker-compose.yml` | Control plane compose for an Unraid host behind a reverse proxy |
 | `android/` | WebView app (plain Java, no AndroidX). `build-apk.sh` builds a signed APK in Docker |
 | `qa/` | Playwright harness against the live control plane (see Testing) |
