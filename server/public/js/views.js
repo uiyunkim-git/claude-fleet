@@ -34,12 +34,23 @@ function claudeBadge(n) {
 
 async function sessionAction(n, s, action) {
   if (action === 'remove') {
-    const ok = await confirmDialog({
+    const del = h('input', { type: 'checkbox' });
+    const ok = await new Promise((resolve) => modal({
       title: `Remove session ${s.name}?`,
-      text: `The tmux session is stopped and removed from the fleet. The folder /workspace/${s.folder} and its Claude conversation history stay on ${n.name}, so you can recreate the session later and it will continue where it left off.`,
-      confirm: 'Remove session', danger: true,
-    });
+      text: `The session is stopped and removed from the fleet. Unless you tick the box, the folder and its Claude conversation history stay on ${n.name}, so a new session there continues where this one left off.`,
+      body: h('label.check', del, h('span', 'Also delete the folder ', h('code', `/workspace/${s.folder}`), ' and its conversation history. This cannot be undone.')),
+      actions: [{ label: 'Cancel', value: false }, { label: 'Remove session', kind: 'danger', value: true }],
+      onClose: (v) => resolve(!!v),
+    }));
     if (!ok) return;
+    if (del.checked && !s.folder.includes('/')) {
+      try {
+        await rpc(n.id, 'workspace.delete', { folder: s.folder, history: true });
+        toast(`Session removed and /workspace/${s.folder} deleted`);
+        if (location.hash.startsWith(`#/s/${n.id}/`)) location.hash = `#/n/${n.id}`;
+      } catch (e) { toast(e.message, 'err', 8000); }
+      return;
+    }
   }
   if (action === 'stop') {
     const ok = await confirmDialog({ title: `Stop ${s.name}?`, text: 'Claude is stopped mid-turn if it is working. The conversation is saved and resumes on the next start.', confirm: 'Stop', danger: true });
@@ -398,8 +409,14 @@ export function nodeView(nodeId) {
         icon(f.git ? 'git' : 'folder'),
         h('div.main-col', h('div.title', f.folder), h('div.sub', [f.git && `branch ${f.git}`, f.hasHistory && 'has Claude history', f.mtime && `modified ${ago(f.mtime)}`].filter(Boolean).join(' · '))),
         f.session
-          ? h('a.btn.sm', { href: `#/s/${nodeId}/${encodeURIComponent(f.session)}` }, icon('terminal'), 'Open')
-          : h('button.btn.sm', { onclick: () => newSessionDialog(nodeId, f.folder) }, icon('play'), 'Start session'))) : h('div.empty.small', 'The workspace is empty.'));
+          ? h('a.btn.sm', { href: `#/s/${nodeId}/${encodeURIComponent(f.session)}` }, icon('terminal'), h('span.hide-sm', 'Open'))
+          : h('button.btn.sm', { onclick: () => newSessionDialog(nodeId, f.folder) }, icon('play'), h('span.hide-sm', 'Start session')),
+        (() => {
+          const more = h('button.btn.ghost.sm.icon', { title: 'More', onclick: () => popupMenu(more, [
+            { label: 'Delete folder…', icon: 'trash', danger: true, run: () => deleteFolderDialog(nodeId, f, loadFolders) },
+          ]) }, icon('more'));
+          return more;
+        })())) : h('div.empty.small', 'The workspace is empty.'));
     } catch (e) { mount(foldersEl, h('div.empty.small', e.message)); }
   };
 
@@ -690,4 +707,29 @@ export function loginView(nodeId) {
 
   start();
   return { el, dispose: () => { disposed = true; } };
+}
+
+function deleteFolderDialog(nodeId, f, onDone) {
+  const n = store.node(nodeId);
+  const typed = h('input.input.mono', { placeholder: f.folder, autocomplete: 'off', autocapitalize: 'off', spellcheck: false });
+  const hist = h('input', { type: 'checkbox', checked: true });
+  modal({
+    title: `Delete /workspace/${f.folder}?`,
+    text: `Every file in this folder on ${n?.name || 'the node'} is permanently deleted${f.git ? ', including uncommitted and unpushed git work' : ''}.${f.session ? ` The session "${f.session}" using it is removed too.` : ''} This cannot be undone.`,
+    body: h('div',
+      h('label.check', hist, h('span', 'Also delete its Claude conversation history')),
+      h('div.field', { style: { marginTop: '14px' } }, h('label', 'Type the folder name to confirm'), typed)),
+    actions: [
+      { label: 'Cancel' },
+      {
+        label: 'Delete folder', kind: 'danger',
+        run: async () => {
+          if (typed.value.trim() !== f.folder) throw new Error('The folder name does not match');
+          await rpc(nodeId, 'workspace.delete', { folder: f.folder, history: hist.checked });
+          toast(`Deleted /workspace/${f.folder}`);
+          onDone?.();
+        },
+      },
+    ],
+  });
 }

@@ -280,6 +280,34 @@ export class Sessions {
     }
   }
 
+  // Permanently delete a top-level workspace folder (and its session, and optionally
+  // its Claude conversation history). Only direct children of the workspace.
+  async deleteFolder(folder, { history = false } = {}) {
+    folder = String(folder || '');
+    if (!folder || folder.includes('/') || folder === '.' || folder === '..' || folder.startsWith('.')) {
+      throw new Error('pick a top-level folder in the workspace');
+    }
+    const dir = this.folderPath(folder);
+    if (path.dirname(dir) !== this.workspace) throw new Error('only top-level folders can be deleted');
+    if (!fs.existsSync(dir)) throw new Error(`/workspace/${folder} does not exist`);
+    for (const s of this.registry.filter((x) => x.folder === folder || x.folder.startsWith(folder + '/'))) {
+      await this.remove(s.name);
+    }
+    const targets = [dir];
+    if (history) targets.push(claudeProjectDir(this.home, dir));
+    for (const t of targets) {
+      try {
+        await fs.promises.rm(t, { recursive: true, force: true });
+      } catch (e) {
+        // Files created by root (e.g. via sudo in a session) need sudo to remove.
+        const r = await run('sudo', ['-n', 'rm', '-rf', '--', t], { allowFail: true, timeout: 280_000 });
+        if (r.code !== 0) throw new Error(`could not delete ${t}: ${e.message}`);
+      }
+    }
+    log(`deleted workspace folder ${folder}${history ? ' and its Claude history' : ''}`);
+    return true;
+  }
+
   async workspaceList() {
     const out = [];
     let entries = [];

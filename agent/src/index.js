@@ -213,6 +213,7 @@ const handlers = {
   'session.capture': (p) => sessions.capture(p.name, p.lines),
   'session.update': (p) => sessions.update(p.name, p),
   'workspace.list': () => sessions.workspaceList(),
+  'workspace.delete': (p) => sessions.deleteFolder(p.folder, { history: !!p.history }),
   'claude.status': async () => { const c = await claudeInfo(); send({ t: 'info', info: { claude: c } }); return c; },
   'claude.logout': async () => { await run('claude', ['auth', 'logout'], { allowFail: true }); return refreshInfo(); },
   'claude.update': async () => {
