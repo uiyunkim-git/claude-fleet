@@ -31,6 +31,7 @@ seed('public_url', 'FLEET_PUBLIC_URL');
 seed('repo', 'FLEET_REPO');
 seed('repo_branch', 'FLEET_REPO_BRANCH');
 seed('agent_image', 'FLEET_AGENT_IMAGE');
+seed('canonical_url', 'FLEET_CANONICAL_URL');
 if (process.env.FLEET_ADMIN_PASSWORD && !db.get('admin_password')) {
   db.set('admin_password', hashPassword(process.env.FLEET_ADMIN_PASSWORD));
   log('admin password initialised from FLEET_ADMIN_PASSWORD');
@@ -46,7 +47,8 @@ const settingsDefaults = () => ({
 // ---------- app ----------
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', 'loopback');
+// Behind Nginx Proxy Manager on a private Docker network: trust its X-Forwarded-* headers.
+app.set('trust proxy', 'loopback, uniquelocal');
 app.use(express.json({ limit: '1mb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -67,6 +69,31 @@ const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => {
 });
 
 app.get('/healthz', (req, res) => res.json({ ok: true, version: VERSION }));
+
+// Browsers use only the canonical URL (e.g. https://agent.example.com through the
+// reverse proxy). Worker traffic is exempt so agents can keep their direct URL.
+const AGENT_PATHS = /^\/(healthz|install\.sh|api\/agent\/|ws\/agent)/;
+app.use((req, res, next) => {
+  const canonical = db.get('canonical_url');
+  if (!canonical || AGENT_PATHS.test(req.path)) return next();
+  let c;
+  try { c = new URL(canonical); } catch { return next(); }
+  if (req.headers.host === c.host) return next();
+  if (req.method === 'GET' && !req.path.startsWith('/api/')) return res.redirect(301, c.origin + req.originalUrl);
+  res.status(421).json({ error: `use ${c.origin}` });
+});
+
+// Android app: served from the data dir when built locally (android/build-apk.sh),
+// otherwise from the GitHub release built by CI.
+app.get('/download/android', (req, res) => {
+  const local = path.join(DATA_DIR, 'app', 'claude-fleet.apk');
+  if (fs.existsSync(local)) {
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    return res.download(local, 'claude-fleet.apk');
+  }
+  const repo = db.get('repo', 'uiyunkim-git/claude-fleet');
+  res.redirect(302, `https://github.com/${repo}/releases/download/android-latest/claude-fleet.apk`);
+});
 
 // Install script mirror (the canonical copy lives in the GitHub repo).
 app.get('/install.sh', (req, res) => {
@@ -219,7 +246,7 @@ api.get('/install-command', wrap((req, res) => {
 }));
 
 // settings
-const PUBLIC_SETTINGS = ['public_url', 'repo', 'repo_branch', 'agent_image', 'git_name', 'git_email', 'claude_extra_args', 'fleet_claude_md'];
+const PUBLIC_SETTINGS = ['canonical_url', 'public_url', 'repo', 'repo_branch', 'agent_image', 'git_name', 'git_email', 'claude_extra_args', 'fleet_claude_md'];
 const SECRET_SETTINGS = ['ts_authkey', 'github_token_sessions'];
 const mask = (v) => (v ? `${v.slice(0, 8)}…${v.slice(-4)}` : '');
 api.get('/settings', (req, res) => {
@@ -333,6 +360,8 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
   };
   if (url.pathname === '/ws/ui') {
+    const canonical = db.get('canonical_url');
+    if (canonical) { try { if (new URL(canonical).host !== req.headers.host) return reject(421, 'Misdirected Request'); } catch {} }
     if (!isAuthed(req)) return reject(401, 'Unauthorized');
     const origin = req.headers.origin;
     if (origin && new URL(origin).host !== req.headers.host) return reject(403, 'Forbidden');

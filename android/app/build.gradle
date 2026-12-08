@@ -1,0 +1,36 @@
+plugins { id 'com.android.application' }
+
+def env = System.getenv()
+android {
+    namespace 'com.claudefleet.app'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.claudefleet.app'
+        minSdk 26
+        targetSdk 34
+        versionCode((project.findProperty('versionCode') ?: '1') as int)
+        versionName "1.0.${project.findProperty('versionCode') ?: '1'}"
+        buildConfigField 'String', 'FLEET_URL', "\"${project.findProperty('fleetUrl')}\""
+    }
+    buildFeatures { buildConfig true }
+    signingConfigs {
+        release {
+            if (env.FLEET_KEYSTORE) {
+                storeFile file(env.FLEET_KEYSTORE)
+                storePassword env.FLEET_KEYSTORE_PASSWORD
+                keyAlias 'fleet'
+                keyPassword env.FLEET_KEYSTORE_PASSWORD
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig env.FLEET_KEYSTORE ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

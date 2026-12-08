@@ -675,7 +675,8 @@ export function settings() {
     const nxt = h('input.input', { type: 'password', autocomplete: 'new-password' });
     mount(body,
       section('Enrollment', 'Used to build the one-line worker install command.',
-        textField('Control plane URL', 'public_url', s, 'How workers reach this server over Tailscale, e.g. http://100.x.y.z:7800', { mono: true }),
+        textField('Web address', 'canonical_url', s, 'The only address browsers may use, e.g. https://agent.example.com behind your reverse proxy. Requests to any other address are redirected there. Workers are not affected.', { mono: true }),
+        textField('Control plane URL', 'public_url', s, 'How new workers reach this server (used in install commands), e.g. https://agent.example.com or http://100.x.y.z:7800', { mono: true }),
         secretField('Tailscale auth key', 'ts_authkey', s, 'Workers without Tailscale join the tailnet with this key. Use a reusable key; tag it if you use ACLs.'),
         h('div.form-grid', { style: { marginTop: '14px' } },
           textField('GitHub repository', 'repo', s, 'Where install.sh and the agent image come from.', { mono: true }),
@@ -688,6 +689,7 @@ export function settings() {
         textField('Extra claude arguments', 'claude_extra_args', s, 'Appended to every launch, e.g. --effort high. Restart sessions to apply.', { mono: true }),
         textField('Fleet-wide instructions', 'fleet_claude_md', s, 'Added to the managed CLAUDE.md on every node.', { area: true })),
       controlPlaneCard(),
+      androidCard(),
       h('div.card', h('div.card-head', h('h2', 'Admin password')), h('div.card-body',
         h('form', {
           onsubmit: async (e) => {
@@ -816,4 +818,15 @@ function controlPlaneCard() {
       h('div.row.wrap', h('div.grow', h('div', h('b', `Version ${info.version}`)), h('div.faint.small', info.canUpdate ? `Installed in ${info.dir}. Sessions can also run "fleet server-update".` : 'Self-update needs the Docker socket and FLEET_SERVER_DIR in the server container.')), btn));
   }).catch((e) => mount(body, h('p', e.message)));
   return h('div.card', h('div.card-head', h('h2', 'Control plane')), body);
+}
+
+export const inAndroidApp = /ClaudeFleetApp/.test(navigator.userAgent);
+
+function androidCard() {
+  return h('div.card', h('div.card-head', h('h2', 'Android app')), h('div.card-body',
+    h('div.row.wrap',
+      h('div.grow', h('div', 'Claude Fleet for Android'), h('div.faint.small', inAndroidApp
+        ? 'You are using the app. Download the latest build to update it.'
+        : 'A full-screen app for this control plane, with your sign-in kept. Open this page on your phone and install the APK (allow installing from your browser when Android asks).')),
+      h('a.btn', { href: '/download/android' }, icon('download'), 'Download APK'))));
 }

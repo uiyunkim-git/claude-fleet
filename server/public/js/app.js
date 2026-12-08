@@ -36,6 +36,7 @@ function buildShell() {
     h('div.nav-section', 'Nodes'),
     nodesNav,
     h('div.sidebar-foot', conn, connText, h('span.spacer'),
+      !/ClaudeFleetApp/.test(navigator.userAgent) && h('a.btn.ghost.sm.icon', { href: '/download/android', title: 'Get the Android app' }, icon('download')),
       h('button.btn.ghost.sm.icon', { title: 'Sign out', onclick: async () => { await api('/logout', { method: 'POST' }).catch(() => {}); disconnect(); location.hash = '#/login'; } }, icon('logout'))));
   const main = h('main.main');
   const topbar = h('div.topbar',
