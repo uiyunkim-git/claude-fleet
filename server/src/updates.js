@@ -1,7 +1,7 @@
 // Update status: compares the commit each image was built from (FLEET_BUILD_SHA)
 // with the newest commit that has published images on GitHub, and Claude Code
 // versions with the latest npm release. Results are cached for a few minutes.
-const TTL = 5 * 60_000;
+const TTL = 2 * 60_000;
 
 export function createUpdates(db, log) {
   let cache = null;

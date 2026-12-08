@@ -15,6 +15,13 @@ setInterval(() => { if (store.connected) loadUpdates(true).catch(() => {}); }, 5
 
 const short = (sha) => (sha ? sha.slice(0, 7) : null);
 
+// "Checked 3m ago · Check now" line shown under every update status.
+function checkedLine() {
+  const b = h('button.btn.ghost.sm', { onclick: (e) => busy(e.currentTarget, () => loadUpdates(true)) }, icon('refresh', 13), 'Check now');
+  return h('div.row.faint.small', { style: { marginTop: '8px', gap: '6px' } },
+    upd.data?.checkedAt ? `Checked ${ago(upd.data.checkedAt)}` : 'Not checked yet', upd.data?.error ? ` · ${upd.data.error}` : '', b);
+}
+
 // One status for a node's agent: progress from the hub wins over version comparison.
 export function agentStatus(n) {
   const u = n.update;
@@ -114,7 +121,7 @@ export function agentCard(n) {
     default:
       status = h('div.faint.small', 'Checking for updates…');
   }
-  mount(body, rows, h('div', { style: { marginTop: '12px' } }, status));
+  mount(body, rows, h('div', { style: { marginTop: '12px' } }, status), s.kind !== 'progress' && checkedLine());
   return h('div.card', h('div.card-head', h('h2.grow', 'Agent & updates'), agentChip(n)), body);
 }
 
@@ -157,8 +164,8 @@ export function controlPlaneCard(onRerender) {
     } else {
       status = h('div.row.wrap', h('span.faint.small', info.canUpdate ? 'Version unknown (local build).' : 'Self-update needs the Docker socket and FLEET_SERVER_DIR.'), info.canUpdate && btn);
     }
-    mount(body, rows, h('div', { style: { marginTop: '12px' } }, status),
-      h('div.faint.small', { style: { marginTop: '10px' } }, info.canUpdate ? 'Sessions can also run "fleet server-update".' : ''));
+    mount(body, rows, h('div', { style: { marginTop: '12px' } }, status), !updating && checkedLine(),
+      h('div.faint.small', { style: { marginTop: '6px' } }, info.canUpdate ? 'Sessions can also run "fleet server-update".' : ''));
   };
   api('/server').then((info) => {
     if (cpWatch && info.build && info.build !== cpWatch.from) cpWatch = null; // new process is up
