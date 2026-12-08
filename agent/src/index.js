@@ -262,11 +262,31 @@ async function selfUpdate() {
   if (!base || !image) throw new Error('this node was installed without self-update support; re-run install.sh');
   if (!fs.existsSync('/var/run/docker.sock')) throw new Error('host Docker is not available in this container');
   await run('docker', ['rm', '-f', 'claude-fleet-updater'], { allowFail: true });
+  const logPath = path.join(base, 'update.log');
+  let logStart = 0;
+  try { logStart = fs.statSync(logPath).size; } catch {}
   const script = 'sleep 3; { date; docker compose pull && docker compose up -d --remove-orphans && docker image prune -f; echo "exit=$?"; } >> update.log 2>&1';
   await run('docker', ['run', '-d', '--rm', '--name', 'claude-fleet-updater', '--entrypoint', 'sh',
     '-v', '/var/run/docker.sock:/var/run/docker.sock', '-v', `${base}:${base}`, '-w', base, image, '-c', script], { timeout: 60_000 });
   send({ t: 'event', level: 'info', text: `${config.nodeName}: updating agent (pulling ${image}); sessions restart in a moment` });
+  // If the image didn't change, compose leaves this container running, so report
+  // the helper's outcome ourselves. (If we get recreated, the new agent's hello does.)
+  watchHelperLog(logPath, logStart).then((r) => { if (r) send({ t: 'update_result', code: r.code, log: r.log }); });
   return 'update started';
+}
+
+async function watchHelperLog(file, start, timeoutMs = 20 * 60_000) {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    await sleep(3000);
+    try {
+      const buf = fs.readFileSync(file);
+      const text = buf.subarray(Math.min(start, buf.length)).toString('utf8');
+      const m = /exit=(\d+)/.exec(text);
+      if (m) return { code: Number(m[1]), log: text.trim().split('\n').slice(-12).join('\n') };
+    } catch {}
+  }
+  return null;
 }
 
 // ---------- Claude sign-in without a terminal (works on phones) ----------

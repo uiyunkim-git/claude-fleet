@@ -36,7 +36,7 @@ export function agentChip(n) {
   switch (s.kind) {
     case 'progress': return h('span.badge.info', h('span.spinner.xs'), s.u.phase === 'downloading' ? 'Updating · downloading' : 'Updating · restarting');
     case 'failed': return h('span.badge.err', 'Update failed');
-    case 'done': return h('span.badge.ok', icon('check', 12), 'Updated');
+    case 'done': return h('span.badge.ok', icon('check', 12), s.u.noop ? 'Up to date' : 'Updated');
     case 'behind': return h('span.badge.info', { title: `${s.a.count ?? 'Some'} newer change(s) available` }, icon('download', 12), 'Update available');
     case 'current': return h('span.badge', { title: `Build ${s.a.build}` }, 'Up to date');
     case 'unknown': return n.online ? h('span.badge.info', { title: 'This agent predates version tracking' }, icon('download', 12), 'Update recommended') : null;
@@ -95,7 +95,9 @@ export function agentCard(n) {
         h('div', { style: { marginTop: '8px' } }, h('button.btn.sm', { onclick: (e) => startUpdate(e.currentTarget) }, icon('refresh'), 'Try again')));
       break;
     case 'done':
-      status = h('div.notice.ok', icon('check', 14), ` Updated to `, h('code', short(s.u.to)), ` ${ago(s.u.endedAt)}.`);
+      status = s.u.noop
+        ? h('div.notice.ok', icon('check', 14), ' Already on the latest build; nothing needed updating.')
+        : h('div.notice.ok', icon('check', 14), ' Updated ', h('code', short(s.u.from) || '?'), ' → ', h('code', short(s.u.to)), ` ${ago(s.u.endedAt)}.`);
       break;
     case 'behind':
       status = h('div.stack', { style: { gap: '8px' } },
@@ -140,10 +142,11 @@ export function controlPlaneCard(onRerender) {
     if (updating) {
       const phase = !store.connected ? 1 : cpWatch?.phase === 'reconnected' ? 2 : 0;
       status = stepper(['Download new image', 'Restart control plane', 'Reconnect'], phase, updating.startedAt);
+      if (store.connected) setTimeout(() => { if (body.isConnected) onRerender?.(); }, 3000); // poll for the outcome
     } else if (info.lastResult && Date.now() - info.lastResult.endedAt < 10 * 60_000) {
       const r = info.lastResult;
       status = r.ok
-        ? h('div.notice.ok', icon('check', 14), ' Updated ', h('code', short(r.from) || '?'), ' → ', h('code', short(r.to)), ` ${ago(r.endedAt)}.`)
+        ? (r.noop ? h('div.notice.ok', icon('check', 14), ' Already on the latest build; nothing needed updating.') : h('div.notice.ok', icon('check', 14), ' Updated ', h('code', short(r.from) || '?'), ' → ', h('code', short(r.to)), ` ${ago(r.endedAt)}.`))
         : h('div.notice.err', h('b', 'Update failed. '), r.error || 'The control plane came back on the same build.', r.log && h('pre.log', r.log));
     } else if (st?.state === 'behind') {
       status = h('div.stack', { style: { gap: '8px' } },

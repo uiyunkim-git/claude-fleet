@@ -137,7 +137,7 @@ subscribe((kind, data) => {
     for (const n of store.nodes) {
       const p = n.update?.phase || null;
       if (lastPhase.has(n.id) && lastPhase.get(n.id) !== p && (p === 'done' || p === 'failed')) {
-        toast(p === 'done' ? `${n.name}: agent updated to ${n.update.to?.slice(0, 7)}` : `${n.name}: agent update failed`, p === 'done' ? 'ok' : 'err', 8000);
+        toast(p === 'failed' ? `${n.name}: agent update failed` : n.update.noop ? `${n.name}: already on the latest build` : `${n.name}: agent updated to ${n.update.to?.slice(0, 7)}`, p === 'done' ? 'ok' : 'err', 8000);
         loadUpdates(true).catch(() => {});
       }
       lastPhase.set(n.id, p);

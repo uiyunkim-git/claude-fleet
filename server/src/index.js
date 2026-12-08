@@ -318,6 +318,22 @@ async function serverUpdate(by) {
   db.event('warn', null, `control plane update started by ${by}; the UI reconnects in a minute`);
   hub.broadcast({ t: 'event', level: 'info', text: 'Control plane is updating; reconnecting shortly', ts: Date.now() });
   // Respond first; the helper waits a few seconds before replacing this container.
+  let logStart = 0;
+  try { logStart = fs.statSync(UPDATE_LOG).size; } catch {}
+  // When the image didn't change, compose keeps this container running: finish here.
+  const watch = setInterval(() => {
+    let text = '';
+    try { const b = fs.readFileSync(UPDATE_LOG); text = b.subarray(Math.min(logStart, b.length)).toString('utf8'); } catch {}
+    const m = /exit=(\d+)/.exec(text);
+    if (!m) return;
+    clearInterval(watch);
+    if (!db.get('server_update')) return;
+    const code = Number(m[1]);
+    db.set('server_update', null);
+    db.set('server_update_result', JSON.stringify({ ok: code === 0, noop: code === 0, from: BUILD, to: BUILD, startedAt: Date.now(), endedAt: Date.now(), error: code === 0 ? null : `The update helper exited with code ${code}.`, log: code === 0 ? null : text.trim().split('\n').slice(-15).join('\n') }));
+    db.event(code === 0 ? 'info' : 'warn', null, code === 0 ? 'control plane already on the latest build; nothing to update' : `control plane update failed (exit ${code})`);
+  }, 3000);
+  setTimeout(() => clearInterval(watch), 20 * 60_000).unref();
   setTimeout(() => composeUpdate({ dir: SERVER_DIR, helperImage, name: 'claude-fleet-server-updater', logFile: 'data/update.log' })
     .catch((e) => {
       db.set('server_update', null);

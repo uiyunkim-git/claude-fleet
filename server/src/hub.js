@@ -169,6 +169,20 @@ export class Hub {
         this.stmts.sessions.run(JSON.stringify(msg.list || []), conn.nodeId);
         this.pushState();
         break;
+      case 'update_result': {
+        const u = this.updating.get(conn.nodeId);
+        if (!u || u.phase !== 'downloading') break;
+        const row = this.stmts.node.get(conn.nodeId);
+        if (msg.code === 0) {
+          Object.assign(u, { phase: 'done', to: u.from, noop: true, endedAt: Date.now() });
+          this.db.event('info', conn.nodeId, `${row.name}: agent already on the latest build; nothing to update`);
+        } else {
+          Object.assign(u, { phase: 'failed', endedAt: Date.now(), error: `The update helper exited with code ${msg.code}.`, log: msg.log || null });
+          this.db.event('warn', conn.nodeId, `${row.name}: agent update failed (exit ${msg.code})`);
+        }
+        this.pushState();
+        break;
+      }
       case 'rpc_res': {
         const p = conn.pending.get(msg.id);
         if (!p) return;
