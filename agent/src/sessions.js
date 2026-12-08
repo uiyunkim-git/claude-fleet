@@ -69,6 +69,7 @@ export class Sessions {
         startedAt: l?.created || null,
         remoteUrl: this.rcUrls.get(s.name) || null,
         model: s.model || null,
+        github: s.github || null,
       };
     });
   }
@@ -84,25 +85,57 @@ export class Sessions {
 
   // ---------- lifecycle ----------
 
-  async create({ name, folder, git, start = true, model }) {
+  async create({ name, folder, git, github, start = true, model }) {
     name = String(name || '').trim();
     if (!NAME_RE.test(name) || RESERVED.test(name)) throw new Error('name: letters, digits, . _ - (max 48, not starting with _)');
     if (this.get(name)) throw new Error(`session ${name} already exists`);
     folder = String(folder || name).trim().replace(/^\/+|\/+$/g, '');
     const dir = this.folderPath(folder);
-    if (git) {
+    let repo = null;
+    if (github?.mode === 'new') {
+      repo = await this.createGithubRepo(name, dir, github);
+    } else if (git) {
+      git = String(git).trim();
+      // owner/repo shorthand means GitHub
+      const short = /^([\w.-]+)\/([\w.-]+?)(\.git)?$/.exec(git);
+      if (short) { repo = `${short[1]}/${short[2]}`; git = `https://github.com/${repo}.git`; }
       const exists = fs.existsSync(dir) && fs.readdirSync(dir).length > 0;
       if (exists) throw new Error(`folder ${folder} already exists and is not empty; cannot clone into it`);
       fs.mkdirSync(path.dirname(dir), { recursive: true });
-      await run('git', ['clone', '--', String(git), dir], { timeout: 280_000, env: this.sessionEnv() });
+      const r = await run('git', ['clone', '--', git, dir], { timeout: 280_000, env: this.sessionEnv(), allowFail: true });
+      if (r.code !== 0) throw new Error(`git clone failed: ${r.stderr.trim().split('\n').slice(-2).join(' ')}`);
     } else {
       fs.mkdirSync(dir, { recursive: true });
     }
-    this.registry.push({ name, folder, desired: start ? 'running' : 'stopped', created: Date.now(), model: model || null });
+    this.registry.push({ name, folder, desired: start ? 'running' : 'stopped', created: Date.now(), model: model || null, github: repo });
     this.save();
     if (start) await this.start(name);
     this.report(true);
     return this.list().find((s) => s.name === name);
+  }
+
+  // Create a GitHub repository for a new project folder and push an initial commit.
+  async createGithubRepo(name, dir, { visibility = 'private', owner } = {}) {
+    const env = this.sessionEnv();
+    if (!env.GH_TOKEN) throw new Error('No GitHub token is configured for sessions (Settings → GitHub token for sessions)');
+    if (fs.existsSync(dir) && fs.readdirSync(dir).length > 0) throw new Error(`/workspace/${path.basename(dir)} already exists and is not empty`);
+    if (!owner) owner = (await run('gh', ['api', 'user', '--jq', '.login'], { env })).stdout.trim();
+    const repo = `${owner}/${name}`;
+    const exists = await run('gh', ['repo', 'view', repo, '--json', 'name'], { env, allowFail: true });
+    if (exists.code === 0) throw new Error(`github.com/${repo} already exists; use "Clone from GitHub" instead`);
+    const vis = visibility === 'public' ? '--public' : '--private';
+    const c = await run('gh', ['repo', 'create', repo, vis, '--description', `${name} (claude-fleet workspace)`], { env, allowFail: true, timeout: 60_000 });
+    if (c.code !== 0) throw new Error(`gh repo create failed: ${c.stderr.trim()}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'README.md'), `# ${name}\n`);
+    const g = (...args) => run('git', args, { cwd: dir, env, timeout: 120_000 });
+    await g('init', '-q', '-b', 'main');
+    await g('add', '-A');
+    await g('commit', '-q', '-m', 'Initial commit');
+    await g('remote', 'add', 'origin', `https://github.com/${repo}.git`);
+    await g('push', '-q', '-u', 'origin', 'main');
+    log(`created github.com/${repo} (${visibility}) for ${name}`);
+    return repo;
   }
 
   update(name, patch) {
@@ -322,7 +355,14 @@ export class Sessions {
         const head = fs.readFileSync(path.join(dir, '.git', 'HEAD'), 'utf8').trim();
         branch = head.startsWith('ref: ') ? head.slice(16) : head.slice(0, 8);
       } catch {}
+      let remote = null;
+      try {
+        const cfg = fs.readFileSync(path.join(dir, '.git', 'config'), 'utf8');
+        const m = /\[remote "origin"\][^[]*?url\s*=\s*(\S+)/.exec(cfg);
+        if (m) { const gh = /github\.com[/:]([^/]+\/[^/]+?)(\.git)?$/.exec(m[1]); remote = gh ? gh[1] : m[1]; }
+      } catch {}
       out.push({
+        remote,
         folder: e.name,
         mtime,
         git: branch,

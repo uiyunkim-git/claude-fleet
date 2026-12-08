@@ -29,7 +29,8 @@ const usage = `usage:
   fleet send <target> -                 read the message from stdin
   fleet whoami                          print this session's address
   fleet update                          pull the latest agent image and restart this node's agent
-                                        (every session on the node restarts and resumes)`;
+                                        (every session on the node restarts and resumes)
+  fleet server-update                   update the central control plane (web UI) to the latest image`;
 
 (async () => {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -51,6 +52,9 @@ const usage = `usage:
     } else if (cmd === 'update') {
       const r = await call('/update');
       console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);
+    } else if (cmd === 'server-update') {
+      const r = await call('/server-update', { from: me || 'shell' });
+      console.log(`${r.result}: the control plane restarts in a few seconds; the web UI reconnects automatically.`);
     } else if (cmd === 'whoami') {
       const r = await call('/whoami', { session: me });
       console.log(`${r.node}/${r.session || '(not in a fleet session)'}`);

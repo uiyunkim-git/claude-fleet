@@ -8,6 +8,7 @@ import { WebSocketServer } from 'ws';
 import { openDb } from './db.js';
 import { createAuth, hashPassword, verifyPassword, parseCookies, COOKIE, randomToken, sha256 } from './auth.js';
 import { Hub } from './hub.js';
+import { composeUpdate, dockerAvailable } from './docker.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -235,7 +236,7 @@ api.put('/settings', wrap((req, res) => {
   for (const k of SECRET_SETTINGS) {
     if (k in body && body[k] !== undefined) db.set(k, String(body[k] ?? '').trim() || null);
   }
-  hub.broadcastConfig();
+  fillGitIdentity().then(() => hub.broadcastConfig());
   db.event('info', null, `settings updated (${Object.keys(body).join(', ')})`);
   res.json({ ok: true });
 }));
@@ -261,6 +262,52 @@ api.post('/messages', wrap(async (req, res) => {
 api.get('/events', (req, res) => {
   res.json(db.raw.prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(Math.min(1000, Number(req.query.limit) || 200)));
 });
+
+// ----- control plane self-update -----
+const SERVER_DIR = process.env.FLEET_SERVER_DIR || '';
+async function serverUpdate(by) {
+  if (!SERVER_DIR || !dockerAvailable()) throw Object.assign(new Error('self-update needs FLEET_SERVER_DIR and the Docker socket mounted into the server container'), { status: 409 });
+  const helperImage = settingsDefaults().agent_image;
+  db.event('warn', null, `control plane update started by ${by}; the UI reconnects in a minute`);
+  hub.broadcast({ t: 'event', level: 'info', text: 'Control plane is updating; reconnecting shortly', ts: Date.now() });
+  // Respond first; the helper waits a few seconds before replacing this container.
+  setTimeout(() => composeUpdate({ dir: SERVER_DIR, helperImage, name: 'claude-fleet-server-updater' })
+    .catch((e) => db.event('error', null, `control plane update failed: ${e.message}`)), 200);
+  return 'update started';
+}
+hub.serverUpdate = serverUpdate;
+api.get('/server', (req, res) => res.json({ version: VERSION, canUpdate: !!SERVER_DIR && dockerAvailable(), dir: SERVER_DIR || null }));
+api.post('/server/update', wrap(async (req, res) => res.json({ ok: true, result: await serverUpdate('web/admin') })));
+
+// ----- GitHub (uses the sessions' token) -----
+async function gh(path) {
+  const token = db.get('github_token_sessions');
+  if (!token) throw Object.assign(new Error('Set a GitHub token in Settings first'), { status: 409 });
+  const r = await fetch(`https://api.github.com${path}`, { headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'user-agent': 'claude-fleet' } });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(`GitHub: ${j.message || r.status}`), { status: 502 });
+  return j;
+}
+api.get('/github/info', wrap(async (req, res) => {
+  const [me, orgs] = await Promise.all([gh('/user'), gh('/user/orgs?per_page=100').catch(() => [])]);
+  res.json({ login: me.login, orgs: orgs.map((o) => o.login) });
+}));
+api.get('/github/repos', wrap(async (req, res) => {
+  const pages = await Promise.all([1, 2, 3].map((p) => gh(`/user/repos?per_page=100&page=${p}&sort=pushed&affiliation=owner,collaborator,organization_member`).catch(() => [])));
+  res.json(pages.flat().map((r) => ({ full_name: r.full_name, private: r.private, pushed_at: r.pushed_at, description: r.description })));
+}));
+
+// Default git author = the token's GitHub account, so sessions can commit right away.
+async function fillGitIdentity() {
+  if (!db.get('github_token_sessions') || (db.get('git_name') && db.get('git_email'))) return;
+  try {
+    const me = await gh('/user');
+    if (!db.get('git_name')) db.set('git_name', me.name || me.login);
+    if (!db.get('git_email')) db.set('git_email', `${me.id}+${me.login}@users.noreply.github.com`);
+    hub.broadcastConfig();
+  } catch (e) { log(`git identity lookup failed: ${e.message}`); }
+}
+fillGitIdentity();
 
 app.use('/api', api);
 

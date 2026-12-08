@@ -140,6 +140,16 @@ The host's Docker daemon is available (\`docker\`, \`docker compose\`, \`docker 
 - Don't stop or remove \`claude-fleet-agent\`${process.env.FLEET_NETWORK_MODE === 'sidecar' ? ' or `claude-fleet-tailscale`' : ''}: every session on this node runs inside it. Run \`fleet update\` to update it safely.
 - Other containers on this host may belong to other people or services. Leave them alone unless asked.
 
+## GitHub
+\`gh\` and \`git\` are signed in to GitHub (\`GH_TOKEN\` is set${config.githubToken ? '' : ' once an admin adds a token in Settings'}). Project folders are normally GitHub repos:
+- Commit in small, meaningful steps and **push to origin regularly** so work is never only on this machine.
+- Create repos with \`gh repo create <owner>/<name> --private|--public\`, open PRs with \`gh pr create\`.
+- Never commit secrets (tokens, keys, .env files).
+
+## Updating the fleet itself
+- \`fleet update\` updates this node's agent (every session here restarts and resumes).
+- \`fleet server-update\` updates the central control plane (web UI) from its GitHub image.
+
 ## Talking to other sessions
 Use the \`fleet\` command to coordinate with sessions on this node and on other nodes:
 
@@ -426,6 +436,7 @@ function startLocalApi() {
       if (req.url === '/whoami') return reply(200, { node: config.nodeName, session: p.session || null });
       if (req.url === '/ls') return reply(200, await request('fleet.list', {}));
       if (req.url === '/update') return reply(200, { result: await selfUpdate() });
+      if (req.url === '/server-update') return reply(200, { result: await request('fleet.serverUpdate', { from: p.from || 'shell' }) });
       if (req.url === '/send') {
         let to = String(p.to || '');
         if (to && !to.includes('/')) to = `${config.nodeName}/${to}`;

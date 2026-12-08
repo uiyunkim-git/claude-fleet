@@ -86,6 +86,7 @@ function sessionRow(n, s, { showNode = true, compact = false } = {}) {
       h('div.sub.ellipsis', compact ? `${n.name} · ${s.state}` : `/workspace/${s.folder}`, !compact && s.model ? ` · ${s.model}` : '', s.lastActivity ? ` · active ${ago(s.lastActivity)}` : '')),
     !compact && h('div.hide-sm', stateBadge(s)),
     h('div.actions',
+      s.github && h('a.btn.ghost.sm.icon', { href: `https://github.com/${s.github}`, target: '_blank', rel: 'noopener', title: `github.com/${s.github}` }, icon('git')),
       s.remoteUrl && h('a.btn.ghost.sm.icon', { href: s.remoteUrl, target: '_blank', rel: 'noopener', title: 'Open in claude.ai (Remote Control)' }, icon('external')),
       h('a.btn.sm', { href: sessionHref(n, s), title: 'Open terminal' }, icon('terminal'), !compact && h('span.hide-sm', 'Open')),
       more));
@@ -94,47 +95,89 @@ function sessionRow(n, s, { showNode = true, compact = false } = {}) {
 export function newSessionDialog(preNode, preFolder) {
   const online = store.nodes.filter((n) => n.online);
   if (!online.length) { toast('No online nodes. Add a worker first.', 'err'); return; }
-  let mode = preFolder ? 'existing' : 'new';
+  const MODES = [['github', 'New GitHub repo'], ['clone', 'Clone from GitHub'], ['existing', 'Existing folder'], ['local', 'Local only']];
+  let mode = preFolder ? 'existing' : (localStorage.getItem('fleet.newMode') || 'github');
+  let visibility = localStorage.getItem('fleet.visibility') || 'private';
+  let gh = null; // { login, orgs } once loaded
+
   const nodeSel = h('select.input', online.map((n) => h('option', { value: n.id, selected: n.id === preNode }, n.name)));
-  const name = h('input.input', { placeholder: 'my-project', value: preFolder || '', autocomplete: 'off', spellcheck: false });
-  const git = h('input.input.mono', { placeholder: 'https://github.com/owner/repo.git (optional)', autocomplete: 'off', spellcheck: false });
-  const folderSel = h('select.input');
+  const name = h('input.input', { placeholder: 'my-project', value: preFolder || '', autocomplete: 'off', spellcheck: false, autocapitalize: 'off' });
   const model = h('select.input', ['', 'opus', 'sonnet', 'fable', 'haiku'].map((m) => h('option', { value: m }, m || 'Default model')));
-  const folderField = h('div.field', h('label', 'Folder'), folderSel, h('div.hint', 'Existing folders in this node\'s workspace. Folders with history resume their last conversation.'));
-  const gitField = h('div.field', h('label', 'Clone a repository'), git, h('div.hint', 'Leave empty to start with an empty folder.'));
-  const seg = h('div.seg');
+  const seg = h('div.seg', { style: { flexWrap: 'wrap' } });
+
+  // new GitHub repo
+  const ownerSel = h('select.input', h('option', 'Loading…'));
+  const visSeg = h('div.seg');
+  const repoPreview = h('div.hint');
+  const ghNote = h('div');
+  const ghField = h('div', ghNote,
+    h('div.form-grid', h('div.field', h('label', 'Owner'), ownerSel), h('div.field', h('label', 'Visibility'), visSeg)),
+    repoPreview);
+
+  // clone
+  const cloneIn = h('input.input.mono', { placeholder: 'owner/repo or https://…/repo.git', autocomplete: 'off', spellcheck: false, autocapitalize: 'off', list: 'fleet-repos' });
+  const repoList = h('datalist', { id: 'fleet-repos' });
+  const cloneField = h('div.field', h('label', 'Repository'), cloneIn, repoList, h('div.hint', 'Pick one of your GitHub repos or paste any git URL. The folder gets the repo\'s name.'));
+
+  // existing folder
+  const folderSel = h('select.input');
+  const folderField = h('div.field', h('label', 'Folder'), folderSel, h('div.hint', 'Folders without a session in this node\'s workspace. Folders with history resume their last conversation.'));
+  const localNote = h('div.hint', 'Creates an empty folder without git or GitHub. You can still run "git init" and "gh repo create" later.');
+
+  const renderVis = () => mount(visSeg, ['private', 'public'].map((v) => h('button', { type: 'button', class: visibility === v ? 'on' : '', onclick: () => { visibility = v; localStorage.setItem('fleet.visibility', v); renderVis(); updatePreview(); } }, v === 'private' ? 'Private' : 'Public')));
+  const updatePreview = () => { repoPreview.textContent = name.value.trim() ? `Creates github.com/${ownerSel.value || '…'}/${name.value.trim()} (${visibility}), pushes an initial commit, and clones it to /workspace/${name.value.trim()}.` : ''; };
+
+  const loadGithub = async () => {
+    if (gh) return;
+    try {
+      gh = await api('/github/info');
+      mount(ownerSel, [gh.login, ...gh.orgs].map((o) => h('option', { value: o }, o)));
+      ghNote.replaceChildren();
+      updatePreview();
+      api('/github/repos').then((repos) => mount(repoList, repos.map((r) => h('option', { value: r.full_name }, `${r.private ? 'private' : 'public'}${r.description ? ` · ${r.description}` : ''}`)))).catch(() => {});
+    } catch (e) {
+      mount(ownerSel, h('option', { value: '' }, '—'));
+      mount(ghNote, h('p', { style: { color: 'var(--warn)', margin: '0 0 10px' } }, e.message, ' ', h('a', { href: '#/settings' }, 'Open Settings')));
+    }
+  };
   const loadFolders = async () => {
     mount(folderSel, h('option', 'Loading…'));
     try {
       const list = await rpc(nodeSel.value, 'workspace.list');
       const free = list.filter((f) => !f.session);
-      mount(folderSel, free.length ? free.map((f) => h('option', { value: f.folder, selected: f.folder === preFolder }, `${f.folder}${f.git ? `  (${f.git})` : ''}${f.hasHistory ? '  · has history' : ''}`)) : h('option', { value: '' }, 'No free folders'));
-      if (mode === 'existing' && !name.value) name.value = folderSel.value;
+      mount(folderSel, free.length ? free.map((f) => h('option', { value: f.folder, selected: f.folder === preFolder }, `${f.folder}${f.remote ? `  (${f.remote})` : f.git ? `  (${f.git})` : ''}${f.hasHistory ? '  · has history' : ''}`)) : h('option', { value: '' }, 'No free folders'));
+      if (mode === 'existing' && !name.dataset.touched) name.value = folderSel.value;
     } catch (e) { mount(folderSel, h('option', { value: '' }, e.message)); }
   };
   const render = () => {
-    mount(seg, ['new', 'existing'].map((m) => h('button', { type: 'button', class: mode === m ? 'on' : '', onclick: () => { mode = m; render(); } }, m === 'new' ? 'New folder' : 'Existing folder')));
+    mount(seg, MODES.map(([m, label]) => h('button', { type: 'button', class: mode === m ? 'on' : '', onclick: () => { mode = m; localStorage.setItem('fleet.newMode', m === 'existing' ? 'github' : m); render(); } }, label)));
+    ghField.style.display = mode === 'github' ? '' : 'none';
+    cloneField.style.display = mode === 'clone' ? '' : 'none';
     folderField.style.display = mode === 'existing' ? '' : 'none';
-    gitField.style.display = mode === 'new' ? '' : 'none';
+    localNote.style.display = mode === 'local' ? '' : 'none';
+    if (mode === 'github' || mode === 'clone') loadGithub();
     if (mode === 'existing') loadFolders();
   };
   folderSel.addEventListener('change', () => { name.value = folderSel.value; });
   nodeSel.addEventListener('change', () => mode === 'existing' && loadFolders());
-  git.addEventListener('input', () => {
-    const m = /([^/]+?)(\.git)?\/?$/.exec(git.value.trim());
+  ownerSel.addEventListener('change', updatePreview);
+  cloneIn.addEventListener('input', () => {
+    const m = /([^/:]+?)(\.git)?\/?$/.exec(cloneIn.value.trim());
     if (m && !name.dataset.touched) name.value = m[1];
   });
-  name.addEventListener('input', () => { name.dataset.touched = '1'; });
+  name.addEventListener('input', () => { name.dataset.touched = '1'; updatePreview(); });
+  renderVis();
   render();
+
   modal({
     title: 'New session',
     text: 'Starts Claude Code in a project folder with permissions bypassed and Remote Control on. It keeps running in the background and resumes its conversation after restarts.',
     body: h('div',
       h('div.field', h('label', 'Node'), nodeSel),
-      h('div.field', h('label', 'Source'), seg),
-      folderField, gitField,
+      h('div.field', h('label', 'Start from'), seg),
+      h('div', { style: { marginTop: '14px' } }, ghField, cloneField, folderField, localNote),
       h('div.form-grid', { style: { marginTop: '14px' } },
-        h('div.field', h('label', 'Session name'), name, h('div.hint', 'Also the folder name for new folders.')),
+        h('div.field', h('label', 'Session name'), name, h('div.hint', 'Also the folder (and new repo) name.')),
         h('div.field', h('label', 'Model'), model))),
     actions: [
       { label: 'Cancel' },
@@ -142,12 +185,19 @@ export function newSessionDialog(preNode, preFolder) {
         label: 'Create session', kind: 'primary',
         run: async () => {
           const params = { name: name.value.trim(), model: model.value || undefined };
-          if (mode === 'existing') params.folder = folderSel.value;
-          else if (git.value.trim()) params.git = git.value.trim();
           if (!params.name) throw new Error('Give the session a name');
-          if (mode === 'existing' && !params.folder) throw new Error('Pick a folder');
+          if (mode === 'github') {
+            if (!ownerSel.value) throw new Error('GitHub is not set up; add a token in Settings');
+            params.github = { mode: 'new', visibility, owner: ownerSel.value };
+          } else if (mode === 'clone') {
+            if (!cloneIn.value.trim()) throw new Error('Pick or paste a repository');
+            params.git = cloneIn.value.trim();
+          } else if (mode === 'existing') {
+            if (!folderSel.value) throw new Error('Pick a folder');
+            params.folder = folderSel.value;
+          }
           await rpc(nodeSel.value, 'session.create', params);
-          toast(`Session ${params.name} started`);
+          toast(mode === 'github' ? `Created github.com/${params.github.owner}/${params.name} and started the session` : `Session ${params.name} started`);
           location.hash = `#/s/${nodeSel.value}/${encodeURIComponent(params.name)}`;
         },
       },
@@ -422,7 +472,7 @@ export function nodeView(nodeId) {
       const list = await rpc(nodeId, 'workspace.list');
       mount(foldersEl, list.length ? list.map((f) => h('div.list-item',
         icon(f.git ? 'git' : 'folder'),
-        h('div.main-col', h('div.title', f.folder), h('div.sub', [f.git && `branch ${f.git}`, f.hasHistory && 'has Claude history', f.mtime && `modified ${ago(f.mtime)}`].filter(Boolean).join(' · '))),
+        h('div.main-col', h('div.title', f.folder), h('div.sub', [f.remote && `github.com/${f.remote}`, f.git && `branch ${f.git}`, f.hasHistory && 'has Claude history', f.mtime && `modified ${ago(f.mtime)}`].filter(Boolean).join(' · '))),
         f.session
           ? h('a.btn.sm', { href: `#/s/${nodeId}/${encodeURIComponent(f.session)}` }, icon('terminal'), h('span.hide-sm', 'Open'))
           : h('button.btn.sm', { onclick: () => newSessionDialog(nodeId, f.folder) }, icon('play'), h('span.hide-sm', 'Start session')),
@@ -637,6 +687,7 @@ export function settings() {
           textField('Git author email', 'git_email', s)),
         textField('Extra claude arguments', 'claude_extra_args', s, 'Appended to every launch, e.g. --effort high. Restart sessions to apply.', { mono: true }),
         textField('Fleet-wide instructions', 'fleet_claude_md', s, 'Added to the managed CLAUDE.md on every node.', { area: true })),
+      controlPlaneCard(),
       h('div.card', h('div.card-head', h('h2', 'Admin password')), h('div.card-body',
         h('form', {
           onsubmit: async (e) => {
@@ -751,4 +802,18 @@ function deleteFolderDialog(nodeId, f, onDone) {
       },
     ],
   });
+}
+
+function controlPlaneCard() {
+  const body = h('div.card-body', h('div.skeleton', { style: { width: '40%' } }));
+  api('/server').then((info) => {
+    const btn = h('button.btn', { disabled: !info.canUpdate }, icon('download'), 'Update control plane');
+    btn.addEventListener('click', async () => {
+      if (!(await confirmDialog({ title: 'Update the control plane?', text: 'Pulls the latest server image from GitHub and restarts the web UI. Sessions on the workers keep running; browsers and agents reconnect automatically within a minute.', confirm: 'Update' }))) return;
+      await busy(btn, () => api('/server/update', { method: 'POST' }), 'Update started; this page reconnects in about a minute').catch(() => {});
+    });
+    mount(body,
+      h('div.row.wrap', h('div.grow', h('div', h('b', `Version ${info.version}`)), h('div.faint.small', info.canUpdate ? `Installed in ${info.dir}. Sessions can also run "fleet server-update".` : 'Self-update needs the Docker socket and FLEET_SERVER_DIR in the server container.')), btn));
+  }).catch((e) => mount(body, h('p', e.message)));
+  return h('div.card', h('div.card-head', h('h2', 'Control plane')), body);
 }

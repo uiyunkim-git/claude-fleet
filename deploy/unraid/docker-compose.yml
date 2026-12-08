@@ -4,18 +4,25 @@
 #   FLEET_TS_AUTHKEY=tskey-... (first start only; editable in Settings afterwards)
 #   FLEET_PUBLIC_URL=http://100.66.178.80:7800
 #   TAILSCALE_IP=100.66.178.80
+#   FLEET_SERVER_DIR=/mnt/user/appdata/claude-fleet   (this folder; enables self-update)
+#   DOCKER_GID=281   (group that owns /var/run/docker.sock: stat -c %g /var/run/docker.sock)
 name: claude-fleet-central
 services:
   server:
     image: ghcr.io/uiyunkim-git/claude-fleet-server:latest
     container_name: claude-fleet-server
     user: "99:100"
+    group_add:
+      - "${DOCKER_GID}"
     environment:
       FLEET_ADMIN_PASSWORD: ${FLEET_ADMIN_PASSWORD:-}
       FLEET_TS_AUTHKEY: ${FLEET_TS_AUTHKEY:-}
       FLEET_PUBLIC_URL: ${FLEET_PUBLIC_URL}
+      FLEET_SERVER_DIR: ${FLEET_SERVER_DIR:-}
     volumes:
       - ./data:/data
+      # host Docker, used only to update this control plane from a helper container
+      - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "${TAILSCALE_IP}:7800:7800"
       - "127.0.0.1:7800:7800"

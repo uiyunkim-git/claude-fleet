@@ -198,6 +198,9 @@ export class Hub {
         const from = `${self.name}/${params.from || '?'}`;
         return this.sendMessage(from, params.to, params.body);
       }
+      case 'fleet.serverUpdate':
+        if (!this.serverUpdate) throw new Error('control plane self-update is not configured');
+        return this.serverUpdate(`${self.name}/${params.from || '?'}`);
       default:
         throw new Error(`unknown method ${method}`);
     }
