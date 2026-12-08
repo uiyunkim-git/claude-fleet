@@ -304,6 +304,8 @@ fi
 
 # ---------------------------------------------------------------- helper CLI
 HELPER=/usr/local/bin/fleet-worker
+# Some hosts have no /usr/local/bin (or a read-only /usr); the helper is a convenience, never fatal.
+if ! mkdir -p /usr/local/bin 2>/dev/null || ! [ -w /usr/local/bin ]; then HELPER="$BASE/fleet-worker"; fi
 cat > "$HELPER" <<EOF
 #!/usr/bin/env bash
 # claude-fleet worker helper (installed by install.sh)
@@ -327,6 +329,7 @@ case "\${1:-status}" in
 esac
 EOF
 chmod +x "$HELPER" 2>/dev/null || true
+[ "$HELPER" = /usr/local/bin/fleet-worker ] || warn "helper installed at $HELPER (no writable /usr/local/bin)"
 
 # ---------------------------------------------------------------- start
 say "Starting containers"
@@ -340,7 +343,7 @@ for i in $(seq 1 60); do
     echo
     echo "  Open the control plane, pick this node and click \"Sign in to Claude\"."
     echo "  Workspace:  $WORKSPACE  (mounted as /workspace)"
-    echo "  Manage:     fleet-worker status | logs | update | shell | uninstall"
+    echo "  Manage:     $HELPER status | logs | update | shell | uninstall"
     echo
     exit 0
   fi
@@ -354,5 +357,5 @@ warn "the agent hasn't connected yet; recent logs:"
 docker logs --tail 20 claude-fleet-agent 2>&1 || true
 [ "$NET" = sidecar ] && { echo; docker logs --tail 10 claude-fleet-tailscale 2>&1 || true; }
 echo
-echo "It keeps retrying in the background. Check with: fleet-worker logs"
+echo "It keeps retrying in the background. Check with: $HELPER logs"
 exit 1
