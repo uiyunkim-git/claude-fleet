@@ -226,11 +226,11 @@ export async function copyText(text, btn) {
 
 export function stateBadge(s) {
   if (!s) return null;
-  const map = { working: ['accent', 'Working'], idle: ['ok', 'Idle'], stopped: ['', 'Stopped'], starting: ['info', 'Starting'] };
+  const map = { working: ['accent', 'Working'], waiting: ['warn', 'Needs input'], idle: ['ok', 'Idle'], stopped: ['', 'Stopped'], starting: ['info', 'Starting'] };
   const [k, t] = map[s.state] || ['', s.state];
-  return h('span.badge', { class: k }, h('span.dot', { class: s.state === 'working' ? 'working' : s.state === 'idle' ? 'ok' : '' }), t);
+  return h('span.badge', { class: k }, h('span.dot', { class: s.state === 'working' ? 'working' : s.state === 'idle' ? 'ok' : s.state === 'waiting' ? 'warn' : '' }), t);
 }
 
 export function stateDot(s) {
-  return h('span.dot', { class: s.state === 'working' ? 'working' : s.state === 'idle' ? 'ok' : s.state === 'starting' ? 'warn' : '', title: s.state });
+  return h('span.dot', { class: s.state === 'working' ? 'working' : s.state === 'idle' ? 'ok' : s.state === 'waiting' || s.state === 'starting' ? 'warn' : '', title: s.state });
 }

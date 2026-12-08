@@ -318,11 +318,12 @@ export function sessions() {
     h('div.card', listEl));
   const update = (kind) => {
     if (kind !== 'state') return;
-    mount(seg, [['all', 'All'], ['running', 'Running'], ['working', 'Working'], ['stopped', 'Stopped']].map(([k, label]) =>
+    mount(seg, [['all', 'All'], ['running', 'Running'], ['working', 'Working'], ['waiting', 'Needs input'], ['stopped', 'Stopped']].map(([k, label]) =>
       h('button', { class: filter === k ? 'on' : '', onclick: () => { filter = k; localStorage.setItem('fleet.sessFilter', k); update('state'); } }, label)));
     let all = store.sessions();
     if (filter === 'running') all = all.filter((s) => s.running);
     if (filter === 'working') all = all.filter((s) => s.state === 'working');
+    if (filter === 'waiting') all = all.filter((s) => s.state === 'waiting');
     if (filter === 'stopped') all = all.filter((s) => !s.running);
     if (q) all = all.filter((s) => `${s.name} ${s.folder} ${s.node.name}`.toLowerCase().includes(q));
     all.sort((a, b) => a.node.name.localeCompare(b.node.name) || a.name.localeCompare(b.name));

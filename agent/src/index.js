@@ -471,7 +471,7 @@ async function main() {
     try { send({ t: 'metrics', m: await collect(WORKSPACE) }); } catch (e) { log(`metrics: ${e.message}`); }
   }, 5000);
   setInterval(async () => {
-    try { await sessions.refresh(); sessions.report(); } catch {}
+    try { await sessions.refresh(); await sessions.scanStates(); sessions.report(); } catch {}
   }, 2000);
   setInterval(() => { sessions.reconcile().catch(() => {}); }, 15_000);
   setInterval(() => { sessions.scanRemoteUrls().then(() => sessions.report()).catch(() => {}); }, 10_000);

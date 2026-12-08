@@ -20,6 +20,7 @@ export class Sessions {
     this.registry = readJson(this.file, []);
     this.live = new Map(); // name -> tmux info
     this.rcUrls = new Map();
+    this.screen = new Map(); // name -> 'working' | 'waiting' | 'idle', read from the visible screen
     this.lastReport = '';
     this.busy = new Set();
   }
@@ -55,7 +56,7 @@ export class Sessions {
     return this.registry.map((s) => {
       const l = this.live.get(s.name);
       let state = 'stopped';
-      if (l) state = now - l.activity < 4000 ? 'working' : 'idle';
+      if (l) state = this.screen.get(s.name) || 'idle';
       if (this.busy.has(s.name)) state = 'starting';
       return {
         name: s.name,
@@ -262,6 +263,24 @@ export class Sessions {
     const r = await this.tmux(['capture-pane', '-p', '-J', '-t', `=${name}:`, '-S', `-${Math.min(2000, lines)}`], { allowFail: true });
     if (r.code !== 0) throw new Error('session is not running');
     return r.stdout.replace(/\s+$/, '');
+  }
+
+  // Read each running session's visible screen to tell what Claude is doing.
+  // "esc to interrupt" is shown in the status line only while a turn is running;
+  // a selection prompt means it is waiting for someone to answer.
+  async scanStates() {
+    const next = new Map();
+    for (const name of this.live.keys()) {
+      if (name.startsWith('_')) continue;
+      const r = await this.tmux(['capture-pane', '-p', '-J', '-t', `=${name}:`], { allowFail: true });
+      if (r.code !== 0) continue;
+      const tail = r.stdout.trimEnd().split('\n').slice(-12).join('\n');
+      let st = 'idle';
+      if (/esc to interrupt/i.test(tail)) st = 'working';
+      else if (/(Enter|↵) to (confirm|select|submit|choose|continue)|Esc to (cancel|close|exit|go back|skip)|Do you want to /i.test(tail)) st = 'waiting';
+      next.set(name, st);
+    }
+    this.screen = next;
   }
 
   // Look for the Remote Control link Claude prints, so the UI can deep-link to claude.ai.
