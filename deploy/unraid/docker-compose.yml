@@ -5,6 +5,7 @@
 #   FLEET_PUBLIC_URL=http://100.66.178.80:7800
 #   TAILSCALE_IP=100.66.178.80
 #   FLEET_SERVER_DIR=/mnt/user/appdata/claude-fleet   (this folder; enables self-update)
+#   PROXY_NETWORK=proxy   (Docker network of your reverse proxy, e.g. Nginx Proxy Manager)
 #   DOCKER_GID=281   (group that owns /var/run/docker.sock: stat -c %g /var/run/docker.sock)
 name: claude-fleet-central
 services:
@@ -26,7 +27,12 @@ services:
     ports:
       - "${TAILSCALE_IP}:7800:7800"
       - "127.0.0.1:7800:7800"
+    networks: [default, proxy]
     restart: unless-stopped
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
+networks:
+  proxy:
+    name: ${PROXY_NETWORK:-proxy}
+    external: true
