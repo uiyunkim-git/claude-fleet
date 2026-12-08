@@ -362,15 +362,37 @@ export function sessionView(nodeId, name) {
   msgInput.addEventListener('input', () => { msgInput.style.height = 'auto'; msgInput.style.height = `${Math.min(160, msgInput.scrollHeight)}px`; });
 
   let started = false;
+  const openedAt = Date.now();
+  let recheck = null;
+  let waitEl = null;
+  const showWaiting = ([title, text, final]) => {
+    waitEl?.remove();
+    waitEl = h('div.term-overlay', h('div.box',
+      final ? null : h('span.spinner', { style: { width: '22px', height: '22px', marginBottom: '12px' } }),
+      h('h2', title), h('p', text),
+      final && h('a.btn', { href: '#/sessions' }, 'All sessions')));
+    wrap.append(waitEl);
+  };
+  const hideWaiting = () => { waitEl?.remove(); waitEl = null; };
   const update = (kind) => {
     if (kind !== 'state') return;
     const n = store.node(nodeId);
     const s = n?.sessions.find((x) => x.name === name);
     if (!store.loaded) return;
     if (!n || !s) {
-      if (!started) mount(wrap, h('div.empty', h('h2', 'Session not found'), h('p', `${name} doesn't exist on this node anymore.`), h('a.btn', { href: '#/sessions' }, 'All sessions')));
+      // The node's session list may simply not have arrived yet (just opened,
+      // node reconnecting). Show a waiting state, and only call it "not found"
+      // once the node is online and has had time to report.
+      if (!started) {
+        const settled = n?.online && Date.now() - openedAt > 5000;
+        showWaiting(settled
+          ? ['Session not found', `${name} doesn't exist on ${n.name} anymore.`, true]
+          : ['Connecting…', n && !n.online ? `${n.name} is offline. This opens automatically when it reconnects.` : 'Waiting for the node to report its sessions.', false]);
+        if (!settled) { clearTimeout(recheck); recheck = setTimeout(() => update('state'), 5200); }
+      }
       return;
     }
+    hideWaiting();
     document.title = `${s.name} · ${n.name} — Claude Fleet`;
     mount(titleEl, h('b', s.name), h('span.mono', `${n.name}:/workspace/${s.folder}`));
     mount(badgeEl, n.online ? stateBadge(s) : h('span.badge.err', 'Node offline'));
@@ -389,7 +411,7 @@ export function sessionView(nodeId, name) {
       setTimeout(() => tv.focus(), 50);
     }
   };
-  return { el, update, dispose: () => { tv?.dispose(); document.title = 'Claude Fleet'; } };
+  return { el, update, dispose: () => { clearTimeout(recheck); tv?.dispose(); document.title = 'Claude Fleet'; } };
 }
 
 // Node shell or Claude login terminal.
