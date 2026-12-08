@@ -332,6 +332,7 @@ async function serverUpdate(by) {
     db.set('server_update', null);
     db.set('server_update_result', JSON.stringify({ ok: code === 0, noop: code === 0, from: BUILD, to: BUILD, startedAt: Date.now(), endedAt: Date.now(), error: code === 0 ? null : `The update helper exited with code ${code}.`, log: code === 0 ? null : text.trim().split('\n').slice(-15).join('\n') }));
     db.event(code === 0 ? 'info' : 'warn', null, code === 0 ? 'control plane already on the latest build; nothing to update' : `control plane update failed (exit ${code})`);
+    hub.broadcast({ t: 'event', level: code === 0 ? 'info' : 'warn', text: code === 0 ? 'Control plane is already on the latest build' : `Control plane update failed (exit ${code})`, ts: Date.now(), scope: 'server-update' });
   }, 3000);
   setTimeout(() => clearInterval(watch), 20 * 60_000).unref();
   setTimeout(() => composeUpdate({ dir: SERVER_DIR, helperImage, name: 'claude-fleet-server-updater', logFile: 'data/update.log' })

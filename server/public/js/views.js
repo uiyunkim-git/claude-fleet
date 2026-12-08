@@ -742,7 +742,7 @@ export function settings() {
   renderCp();
   loadUpdates().then(renderCp).catch(() => {});
   load().catch((e) => mount(body, h('p', e.message)));
-  return { el, update: (k) => { if (k === 'conn' || k === 'updates') renderCp(); } };
+  return { el, update: (k) => { if (k === 'conn' || k === 'updates' || k === 'event') renderCp(); } };
 }
 
 export function notFound() {
