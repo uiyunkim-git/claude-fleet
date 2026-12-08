@@ -114,10 +114,12 @@ async function applyConfig(c) {
   lines.push(`export FLEET_NODE=${shq(config.nodeName || '')}`);
   fs.writeFileSync(path.join(STATE_DIR, 'env'), lines.join('\n') + '\n', { mode: 0o600 });
 
+  // Folders created on the host (often by root) would otherwise trip git's ownership check.
+  await run('git', ['config', '--global', '--replace-all', 'safe.directory', '*'], { allowFail: true });
   if (config.gitName) await run('git', ['config', '--global', 'user.name', config.gitName], { allowFail: true });
   if (config.gitEmail) await run('git', ['config', '--global', 'user.email', config.gitEmail], { allowFail: true });
   if (config.githubToken) {
-    await run('git', ['config', '--global', 'credential.https://github.com.helper', ''], { allowFail: true });
+    await run('git', ['config', '--global', '--replace-all', 'credential.https://github.com.helper', ''], { allowFail: true });
     await run('git', ['config', '--global', '--add', 'credential.https://github.com.helper', '!/usr/bin/gh auth git-credential'], { allowFail: true });
   }
   writeManagedClaudeMd();

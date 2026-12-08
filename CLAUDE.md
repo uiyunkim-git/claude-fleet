@@ -1,0 +1,79 @@
+# Claude Fleet: notes for Claude Code
+
+A web control plane for Claude Code sessions running on many machines. One
+**server** (control plane + web UI) and an **agent** container on every worker.
+Workers join over Tailscale with the one-line `install.sh` command from the UI.
+Read `README.md` for the user-facing overview. This file covers how the code is
+put together and how to change it safely. Deployment-specific notes (paths,
+secrets, people) live in `CLAUDE.local.md`, which is gitignored.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `server/src/index.js` | Express app: auth, enrollment, REST API, RPC allowlist, settings, self-update, canonical-host redirect, `/download/android` |
+| `server/src/hub.js` | WebSocket hub: agent connections, UI connections, terminal channels with flow control, messaging between sessions, metrics history, agent update tracking |
+| `server/src/updates.js` | Update status: compares each image's `FLEET_BUILD_SHA` with the newest successful `images.yml` run on `main` (GitHub compare API) and Claude Code with npm latest. 2 min cache |
+| `server/src/docker.js` | Docker Engine API over the socket; `composeUpdate` recreates the server from a helper container |
+| `server/src/db.js`, `auth.js` | SQLite (better-sqlite3) schema, settings, events; scrypt password, session cookies (sha256 of token stored) |
+| `server/public/` | Vanilla-JS SPA, no build step. `app.js` shell/router/drawer, `views.js` pages and dialogs, `updates.js` update UI, `resources.js` metrics UI, `terminal.js` xterm, `lib.js` `h()` DOM helper |
+| `agent/src/index.js` | Agent: enrollment, hub connection, RPC handlers, terminals (node-pty to tmux), config apply (writes `~/.fleet/env`, git config, managed `/etc/claude-code/CLAUDE.md`), self-update, local API at `~/.fleet/agent.sock` |
+| `agent/src/sessions.js` | Session lifecycle in tmux (`tmux -L fleet`), workspace folders, GitHub repo create/clone, state detection from the screen, startup-dialog guard |
+| `agent/bin/fleet` | CLI inside sessions: `ls`, `send`, `whoami`, `update`, `server-update` |
+| `agent/bin/fleet-session` | Launches `claude --dangerously-skip-permissions --remote-control ... [--continue]` |
+| `install.sh` | Worker installer: writes `.env` + `docker-compose.yml` into the install dir, Tailscale sidecar or host network, GPU, host Docker. Also installs the `fleet-worker` helper |
+| `deploy/unraid/docker-compose.yml` | Control plane compose for an Unraid host behind a reverse proxy |
+| `android/` | WebView app (plain Java, no AndroidX). `build-apk.sh` builds a signed APK in Docker |
+| `qa/` | Playwright harness against the live control plane (see Testing) |
+
+Protocol (agent ↔ hub, JSON over `/ws/agent`): `hello`, `metrics`, `sessions`,
+`rpc`/`rpc_res`, `term_open|data|in|resize|pause|resume|close|exit`, `req`/`res`
+(for the `fleet` CLI), `config`, `revoked`, `update_result`, `event`. Browser
+calls to agents go through `POST /api/nodes/:id/rpc` and must be in the server's
+RPC allowlist.
+
+## Conventions
+
+- No frameworks and no build step in the UI. Build DOM with `h('tag.class', attrs, ...children)`.
+  `h()` renders `0`, so never write `cond && h(...)` where `cond` can be a number; use a boolean.
+- Grid children need `min-width: 0` (already global for `.grid > *`) or long text overflows on phones.
+- Every UI change must work at phone width (390px): no horizontal scroll, the drawer, the terminal keybar.
+- Colors in the resources UI mean risk, not load (a GPU at 100% is fine; VRAM at 99% is not).
+- Session state comes from the visible screen, not tmux activity: `esc to interrupt` means working;
+  `Enter to confirm/select`, `Esc to cancel/close` or `Do you want to` means waiting for input.
+- Claude Code start-up dialogs block unattended sessions. The agent pre-seeds `~/.claude.json`
+  flags and `guardStartup` presses Esc on known dialogs for 60s. When a new Claude Code release
+  adds a dialog, extend that list rather than prompting the user.
+- A single slash command sent to a session needs a second Enter to submit.
+- Bind mounts given to the host Docker daemon use host paths. Inside a worker, `/workspace` is also
+  mounted at `$FLEET_HOST_WORKSPACE`; scripts that call `docker run -v` must translate `/workspace/...`
+  to that (see `hostpath()` in `android/build-apk.sh` and `qa/run.sh`).
+- Never commit secrets. The repo is public.
+
+## Releasing
+
+1. Commit and push to `main`. `images.yml` builds `ghcr.io/uiyunkim-git/claude-fleet-{server,agent}:latest`
+   with `FLEET_BUILD_SHA` (about 3–5 min: `gh run watch` or `gh run list -w images.yml`).
+2. The UI then shows "Update available" on the control plane and each node.
+3. Roll out:
+   - Control plane: Settings → Control plane → Update, or `fleet server-update` from a session.
+     The web UI disconnects for ~15s; the result appears in the card and as a toast.
+   - Workers: node page → Update agent, Nodes → Update N nodes, or `fleet update` on that node.
+     Updating a node restarts all its sessions; they come back with `--continue`, but a turn in
+     progress is interrupted. Check that no session there is Working first.
+4. Verify on the live system (Testing below), not just by reading code.
+
+The Android app only needs rebuilding when `android/` changes: `android/build-apk.sh <signing dir> <out.apk>`.
+
+## Testing
+
+- Syntax: `node --check` on changed JS files; `bash -n install.sh`.
+- Live UI: `qa/run.sh qa/smoke.mjs` visits every page at desktop and phone size, saves screenshots
+  to `qa/shots/`, and fails on page errors, 5xx responses or horizontal overflow. It signs in with a
+  throwaway session row it deletes afterwards, so no password is needed. Write focused scripts next
+  to it (import from `qa/lib.mjs`) for the feature you changed, and look at the screenshots with Read.
+- Agent behaviour: `docker exec -u dev claude-fleet-agent tmux -L fleet capture-pane -p -t <session>`
+  shows what a session's screen looks like.
+- Unreleased agent/server changes can be tested before pushing by building the image locally with the
+  same tag (`docker build -t ghcr.io/uiyunkim-git/claude-fleet-agent:latest agent`) and
+  `docker compose up -d` (no pull) in the install dir. CI's image replaces it on the next update.

@@ -6,3 +6,6 @@ data/
 android/app/build/
 android/.gradle/
 android/build/
+qa/node_modules/
+qa/shots/
+CLAUDE.local.md
