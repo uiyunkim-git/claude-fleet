@@ -15,6 +15,7 @@ const STATE_DIR = path.join(HOME, '.fleet');
 const CRED_FILE = process.env.FLEET_CRED_FILE || '/etc/fleet/agent/credentials.json';
 const SERVER = (process.env.FLEET_SERVER || '').replace(/\/$/, '');
 const SOCK = path.join(STATE_DIR, 'agent.sock');
+const REVOKED_FILE = path.join(path.dirname(CRED_FILE), 'revoked.json');
 
 if (!SERVER) { console.error('FLEET_SERVER is not set'); process.exit(1); }
 fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -41,6 +42,11 @@ async function credentials() {
   if (existing?.nodeId && existing?.secret && existing.server === SERVER) return existing;
   const token = process.env.FLEET_ENROLL_TOKEN;
   if (!token) throw new Error(`no credentials in ${CRED_FILE} and FLEET_ENROLL_TOKEN is not set`);
+  // A node removed in the web UI must not silently re-enroll with the token it was
+  // installed with; re-running install.sh clears this marker.
+  if (readJson(REVOKED_FILE, null)?.token === token) {
+    throw Object.assign(new Error('this node was removed from the fleet; re-run the install command from the web UI to join again'), { fatal: true });
+  }
   const res = await fetch(`${SERVER}/api/agent/enroll`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -353,6 +359,7 @@ async function onMessage(msg) {
     case 'revoked':
       log(`server revoked this node: ${msg.reason}`);
       try { fs.unlinkSync(CRED_FILE); } catch {}
+      try { writeJsonAtomic(REVOKED_FILE, { token: process.env.FLEET_ENROLL_TOKEN || null, at: Date.now(), reason: msg.reason }, 0o600); } catch {}
       break;
   }
 }

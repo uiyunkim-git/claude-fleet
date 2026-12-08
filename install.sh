@@ -175,6 +175,7 @@ fi
 [ "$PUID" = 0 ] && { PUID=1000; PGID=1000; }
 chown "$PUID:$PGID" "$WORKSPACE"
 chmod 700 "$BASE/agent"
+rm -f "$BASE/agent/revoked.json"   # re-installing re-joins a node that was removed in the UI
 
 HOST_OS="$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") || uname -sr)"
 [ "$IS_UNRAID" = 1 ] && HOST_OS="Unraid $(sed -n 's/version="\(.*\)"/\1/p' /etc/unraid-version)"
