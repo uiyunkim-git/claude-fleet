@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// fleet: talk to other Claude sessions in the fleet (via the local agent).
+// fleet: manage this claude-fleet install from inside a session (via the local agent).
+// Sessions talk to each other with Claude Code's own ListAgents/SendMessage tools.
 const http = require('node:http');
 const path = require('node:path');
 const SOCK = path.join(process.env.HOME || '/home/dev', '.fleet', 'agent.sock');
@@ -20,44 +21,20 @@ function call(route, body) {
   });
 }
 
-const readStdin = () => new Promise((r) => { let d = ''; process.stdin.on('data', (c) => (d += c)); process.stdin.on('end', () => r(d)); });
-
 const usage = `usage:
-  fleet ls                              list nodes and sessions
-  fleet send <node>/<session> <text>    send a message into another session's prompt
-  fleet send <session> <text>           ... on this node
-  fleet send <target> -                 read the message from stdin
-  fleet whoami                          print this session's address
   fleet update                          pull the latest agent image and restart this node's agent
                                         (every session on the node restarts and resumes)
   fleet server-update                   update the central control plane (web UI) to the latest image`;
 
 (async () => {
-  const [cmd, ...rest] = process.argv.slice(2);
+  const [cmd] = process.argv.slice(2);
   try {
-    if (cmd === 'ls' || cmd === 'list') {
-      const nodes = await call('/ls');
-      for (const n of nodes) {
-        console.log(`${n.node}  ${n.online ? 'online' : 'offline'}${n.gpus.length ? `  [${n.gpus.join(', ')}]` : ''}`);
-        for (const s of n.sessions) console.log(`  ${n.node}/${s.name}  ${s.state}  /workspace/${s.folder}`);
-        if (!n.sessions.length) console.log('  (no sessions)');
-      }
-    } else if (cmd === 'send') {
-      const to = rest.shift();
-      let body = rest.join(' ');
-      if (!to || !body) { console.error(usage); process.exit(2); }
-      if (body === '-') body = await readStdin();
-      const r = await call('/send', { to, body, from: me || 'shell' });
-      console.log(`delivered to ${r.to_addr}`);
-    } else if (cmd === 'update') {
+    if (cmd === 'update') {
       const r = await call('/update');
       console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);
     } else if (cmd === 'server-update') {
       const r = await call('/server-update', { from: me || 'shell' });
       console.log(`${r.result}: the control plane restarts in a few seconds; the web UI reconnects automatically.`);
-    } else if (cmd === 'whoami') {
-      const r = await call('/whoami', { session: me });
-      console.log(`${r.node}/${r.session || '(not in a fleet session)'}`);
     } else {
       console.log(usage);
       process.exit(cmd ? 2 : 0);

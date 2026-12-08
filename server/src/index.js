@@ -198,7 +198,7 @@ api.delete('/nodes/:id', wrap((req, res) => {
 
 const RPC_ALLOWED = new Set([
   'session.create', 'session.start', 'session.stop', 'session.restart', 'session.remove',
-  'session.send', 'session.capture', 'session.update',
+  'session.update',
   'workspace.list', 'workspace.delete', 'node.update', 'claude.status', 'claude.logout', 'node.refresh', 'claude.update', 'claude.login.start', 'claude.login.submit',
 ]);
 api.post('/nodes/:id/rpc', wrap(async (req, res) => {
@@ -280,14 +280,7 @@ api.post('/password', wrap((req, res) => {
   res.json({ ok: true });
 }));
 
-// messages & events
-api.get('/messages', (req, res) => {
-  res.json(db.raw.prepare('SELECT * FROM messages ORDER BY id DESC LIMIT ?').all(Math.min(500, Number(req.query.limit) || 200)));
-});
-api.post('/messages', wrap(async (req, res) => {
-  const msg = await hub.sendMessage('web/admin', req.body?.to, req.body?.body);
-  res.json(msg);
-}));
+// events
 api.get('/events', (req, res) => {
   res.json(db.raw.prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(Math.min(1000, Number(req.query.limit) || 200)));
 });

@@ -15,7 +15,6 @@ const routes = [
   [/^\/n\/([^/]+)$/, (m) => V.nodeView(m[1])],
   [/^\/n\/([^/]+)\/login$/, (m) => V.loginView(m[1])],
   [/^\/n\/([^/]+)\/(shell|login-term)$/, (m) => V.auxTerminal(m[1], m[2] === 'login-term' ? 'login' : m[2])],
-  [/^\/messages$/, () => V.messages()],
   [/^\/add$/, () => V.addWorker()],
   [/^\/settings$/, () => V.settings()],
 ];
@@ -32,7 +31,6 @@ function buildShell() {
       navLink('#/', 'grid', 'Overview'),
       navLink('#/sessions', 'terminal', 'Sessions', 'nav-sessions'),
       navLink('#/nodes', 'server', 'Nodes', 'nav-nodes'),
-      navLink('#/messages', 'message', 'Messages'),
       navLink('#/add', 'plus', 'Add worker'),
       navLink('#/settings', 'settings', 'Settings')),
     h('div.nav-section', 'Nodes'),

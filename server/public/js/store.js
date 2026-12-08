@@ -10,7 +10,6 @@ export const store = {
   nodes: [],
   connected: false,
   loaded: false,
-  messages: [],
   node(id) { return this.nodes.find((n) => n.id === id || n.name === id); },
   sessions() {
     return this.nodes.flatMap((n) => n.sessions.map((s) => ({ ...s, node: n })));
@@ -46,7 +45,6 @@ export function connect() {
         break;
       case 'term_data': channels.get(msg.ch)?.onData(msg.d); break;
       case 'term_exit': channels.get(msg.ch)?.onExit(msg); break;
-      case 'message': emit('message', msg.msg); break;
       case 'event': emit('event', msg); break;
     }
   };

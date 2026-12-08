@@ -37,15 +37,6 @@ export function openDb(dataDir) {
       sessions TEXT,
       enrolled_with TEXT
     );
-    CREATE TABLE IF NOT EXISTS messages (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ts INTEGER NOT NULL,
-      from_addr TEXT NOT NULL,
-      to_addr TEXT NOT NULL,
-      body TEXT NOT NULL,
-      status TEXT NOT NULL,
-      error TEXT
-    );
     CREATE TABLE IF NOT EXISTS events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       ts INTEGER NOT NULL,
@@ -54,7 +45,6 @@ export function openDb(dataDir) {
       text TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
-    CREATE INDEX IF NOT EXISTS messages_ts ON messages(ts);
   `);
 
   const getS = db.prepare('SELECT value FROM settings WHERE key = ?');

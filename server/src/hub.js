@@ -1,5 +1,5 @@
 // The hub keeps one WebSocket per worker agent and any number of browser
-// sockets, and relays terminal streams, RPCs and fleet messages between them.
+// sockets, and relays terminal streams, RPCs and fleet CLI requests between them.
 import crypto from 'node:crypto';
 import { sha256, safeEqual, randomToken } from './auth.js';
 
@@ -24,7 +24,6 @@ export class Hub {
       seen: db.raw.prepare('UPDATE nodes SET last_seen = ? WHERE id = ?'),
       info: db.raw.prepare('UPDATE nodes SET info = ?, last_seen = ? WHERE id = ?'),
       sessions: db.raw.prepare('UPDATE nodes SET sessions = ? WHERE id = ?'),
-      insMsg: db.raw.prepare('INSERT INTO messages(ts, from_addr, to_addr, body, status, error) VALUES(?, ?, ?, ?, ?, ?)'),
     };
     setInterval(() => this._flowControl(), 250).unref();
   }
@@ -222,17 +221,6 @@ export class Hub {
   async _agentRequest(conn, method, params) {
     const self = this.stmts.node.get(conn.nodeId);
     switch (method) {
-      case 'fleet.list':
-        return this.snapshot().map((n) => ({
-          node: n.name,
-          online: n.online,
-          gpus: n.info?.gpus?.map((g) => g.name) || [],
-          sessions: n.sessions.map((s) => ({ name: s.name, folder: s.folder, running: s.running, state: s.state })),
-        }));
-      case 'fleet.send': {
-        const from = `${self.name}/${params.from || '?'}`;
-        return this.sendMessage(from, params.to, params.body);
-      }
       case 'fleet.serverUpdate':
         if (!this.serverUpdate) throw new Error('control plane self-update is not configured');
         return this.serverUpdate(`${self.name}/${params.from || '?'}`);
@@ -256,36 +244,6 @@ export class Hub {
       });
       conn.ws.send(JSON.stringify({ t: 'rpc', id, method, params }));
     });
-  }
-
-  resolveNode(nameOrId) {
-    const rows = this.stmts.nodes.all();
-    return rows.find((r) => r.id === nameOrId) || rows.find((r) => r.name === nameOrId)
-      || rows.find((r) => r.name.toLowerCase() === String(nameOrId).toLowerCase());
-  }
-
-  async sendMessage(from, to, body) {
-    body = String(body || '').trim();
-    if (!body) throw new Error('empty message');
-    if (body.length > 20000) throw new Error('message too long (max 20000 chars)');
-    const m = /^([^/\s]+)\/([^/\s]+)$/.exec(String(to || ''));
-    if (!m) throw new Error('address must be <node>/<session>');
-    const node = this.resolveNode(m[1]);
-    let status = 'delivered';
-    let error = null;
-    try {
-      if (!node) throw new Error(`unknown node ${m[1]}`);
-      const text = `[fleet message from ${from}]\n${body}\n(reply with: fleet send ${from} "<message>")`;
-      await this.rpc(node.id, 'session.send', { name: m[2], text, enter: true });
-    } catch (e) {
-      status = 'failed';
-      error = e.message;
-    }
-    const info = this.stmts.insMsg.run(Date.now(), from, to, body, status, error);
-    const msg = { id: Number(info.lastInsertRowid), ts: Date.now(), from_addr: from, to_addr: to, body, status, error };
-    this.broadcast({ t: 'message', msg });
-    if (status === 'failed') throw new Error(error);
-    return msg;
   }
 
   disconnectNode(nodeId, reason = 'removed') {

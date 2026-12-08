@@ -69,7 +69,6 @@ function sessionMenu(btn, n, s) {
   popupMenu(btn, [
     { label: 'Open terminal', icon: 'terminal', run: () => { location.hash = sessionHref(n, s); } },
     s.remoteUrl && { label: 'Open in claude.ai', icon: 'external', run: () => window.open(s.remoteUrl, '_blank', 'noopener') },
-    { label: 'Send message…', icon: 'send', run: () => messageDialog(`${n.name}/${s.name}`) },
     '-',
     s.running ? { label: 'Restart', icon: 'restart', run: () => sessionAction(n, s, 'restart') } : { label: 'Start', icon: 'play', run: () => sessionAction(n, s, 'start') },
     s.running && { label: 'Stop', icon: 'stop', run: () => sessionAction(n, s, 'stop') },
@@ -221,25 +220,6 @@ function modelDialog(n, s) {
   });
 }
 
-export function messageDialog(to) {
-  const targets = store.sessions();
-  const sel = h('select.input', targets.map((s) => {
-    const a = `${s.node.name}/${s.name}`;
-    return h('option', { value: a, selected: a === to }, `${a}${s.running ? '' : ' (stopped)'}`);
-  }));
-  const body = h('textarea.input', { placeholder: 'Message to type into the session\'s prompt…', rows: 5 });
-  body.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) m.el.querySelector('.btn.primary').click(); });
-  const m = modal({
-    title: 'Send message',
-    text: 'The message is pasted into the session as a prompt, tagged as coming from web/admin.',
-    body: h('div', h('div.field', h('label', 'To'), sel), h('div.field', h('label', 'Message'), body, h('div.hint', 'Ctrl/⌘ + Enter to send'))),
-    actions: [
-      { label: 'Cancel' },
-      { label: 'Send', kind: 'primary', run: async () => { await api('/messages', { method: 'POST', body: { to: sel.value, body: body.value } }); toast(`Delivered to ${sel.value}`); } },
-    ],
-  });
-}
-
 // ---------- overview ----------
 
 export function overview() {
@@ -251,7 +231,6 @@ export function overview() {
   const feed = h('div.feed');
   const el = page(
     pageHead('Overview', 'Every node and Claude session in the fleet.',
-      h('button.btn', { onclick: () => messageDialog() }, icon('send'), 'Message'),
       h('button.btn.primary', { onclick: () => newSessionDialog() }, icon('plus'), 'New session')),
     bannerSlot,
     kpis,
@@ -587,21 +566,6 @@ async function removeNode(n) {
   });
   if (!ok) return;
   try { await api(`/nodes/${n.id}`, { method: 'DELETE' }); toast('Node removed'); location.hash = '#/nodes'; } catch (e) { toast(e.message, 'err'); }
-}
-
-// ---------- messages ----------
-
-export function messages() {
-  const listEl = h('div');
-  const el = page(pageHead('Messages', 'Messages between sessions. Sessions send them with the fleet CLI (fleet send node/session "…"); you can send from here too.',
-    h('button.btn.primary', { onclick: () => messageDialog() }, icon('send'), 'New message')), h('div.card', listEl));
-  let items = [];
-  const render = () => mount(listEl, items.length ? items.map((m) => h('div.msg',
-    h('div.meta', h('b', m.from_addr), '→', h('b', m.to_addr), h('span', datetime(m.ts)), m.status === 'failed' ? h('span.badge.err', `failed: ${m.error}`) : h('span.badge.ok', 'delivered')),
-    h('pre', m.body))) : empty('message', 'No messages yet', 'When sessions talk to each other with "fleet send", the conversation shows up here.'));
-  api('/messages').then((r) => { items = r; render(); }).catch((e) => toast(e.message, 'err'));
-  mount(listEl, loading());
-  return { el, update: (k, d) => { if (k === 'message') { items.unshift(d); render(); } } };
 }
 
 // ---------- add worker ----------

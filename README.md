@@ -5,7 +5,7 @@ A self-hosted control plane for running many [Claude Code](https://claude.com/cl
 - **One web UI** for every node and session: live terminals (xterm.js over WebSocket), GPU/CPU/memory, start/stop/restart, new sessions from empty folders, existing folders or git clones.
 - **One-line workers.** `curl … | sudo bash` on any Linux box installs Docker (and the NVIDIA Container Toolkit if there's a GPU), joins your Tailscale tailnet, pulls the agent image and enrolls with the control plane.
 - **Sessions that don't die.** Each project folder runs one Claude Code session in tmux inside the worker container, with `--dangerously-skip-permissions`, **Remote Control** on (so it also shows up in claude.ai/code and the Claude app), and `--continue` so the folder's conversation resumes after restarts, crashes and reboots.
-- **Sessions talk to each other.** All sessions on a node run as the same user in the same container, so Claude Code's own local session messaging works. Across nodes, the `fleet` CLI in every container relays messages through the control plane: `fleet ls`, `fleet send gpu-box/trainer "…"`.
+- **Claude Code does the rest.** Fleet only provisions and supervises. Talking to sessions from a phone, sessions messaging each other across nodes (`ListAgents`/`SendMessage`), push notifications and session status all come from Claude Code itself through Remote Control. Fleet doesn't rebuild those.
 
 ```
  browser ──https/wss──▶ control plane (server/) ◀──wss over Tailscale── agent container (agent/) on each worker

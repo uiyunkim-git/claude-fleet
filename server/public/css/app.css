@@ -277,11 +277,6 @@ textarea.input { height: auto; min-height: 90px; padding: 9px 11px; resize: vert
 .feed .ev.warn span { color: var(--warn); }
 .feed .ev.error span { color: var(--err); }
 
-.msg { padding: 12px 16px; border-top: 1px solid var(--border); }
-.msg:first-child { border-top: 0; }
-.msg .meta { display: flex; gap: 8px; align-items: center; font-size: 12.5px; color: var(--text-3); flex-wrap: wrap; }
-.msg .meta b { color: var(--text-2); font-weight: 550; }
-.msg pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font: 13px/1.55 var(--sans); }
 
 /* ---------- responsive ---------- */
 @media (max-width: 1100px) { .grid.two { grid-template-columns: 1fr; } }

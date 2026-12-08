@@ -20,7 +20,7 @@ export class Sessions {
     this.registry = readJson(this.file, []);
     this.live = new Map(); // name -> tmux info
     this.rcUrls = new Map();
-    this.screen = new Map(); // name -> 'working' | 'waiting' | 'idle', read from the visible screen
+    this.states = new Map(); // name -> 'working' | 'waiting' | 'idle', as Claude Code reports it
     this.lastReport = '';
     this.busy = new Set();
   }
@@ -56,7 +56,7 @@ export class Sessions {
     return this.registry.map((s) => {
       const l = this.live.get(s.name);
       let state = 'stopped';
-      if (l) state = this.screen.get(s.name) || 'idle';
+      if (l) state = this.states.get(s.name) || 'idle';
       if (this.busy.has(s.name)) state = 'starting';
       return {
         name: s.name,
@@ -236,51 +236,18 @@ export class Sessions {
     return true; // the folder and the conversation history are kept
   }
 
-  // Paste text into the session (bracketed paste, so multi-line input stays one prompt) and submit it.
-  async send(name, text, enter = true) {
-    if (!this.get(name) && !name.startsWith('_')) throw new Error(`no session ${name}`);
-    await this.refresh();
-    if (!this.live.has(name)) {
-      if (this.get(name)) await this.start(name);
-      await new Promise((r) => setTimeout(r, 6000));
-    }
-    const buf = `fleet-send-${Date.now()}`;
-    await this.tmux(['load-buffer', '-b', buf, '-'], { input: text });
-    await this.tmux(['paste-buffer', '-d', '-p', '-b', buf, '-t', `=${name}:`]);
-    if (enter) {
-      await new Promise((r) => setTimeout(r, 300));
-      await this.tmux(['send-keys', '-t', `=${name}:`, 'Enter']);
-      // For /commands the first Enter only accepts the autocomplete suggestion.
-      if (/^\/\S+$/.test(text.trim())) {
-        await new Promise((r) => setTimeout(r, 400));
-        await this.tmux(['send-keys', '-t', `=${name}:`, 'Enter']);
-      }
-    }
-    return true;
-  }
-
-  async capture(name, lines = 60) {
-    const r = await this.tmux(['capture-pane', '-p', '-J', '-t', `=${name}:`, '-S', `-${Math.min(2000, lines)}`], { allowFail: true });
-    if (r.code !== 0) throw new Error('session is not running');
-    return r.stdout.replace(/\s+$/, '');
-  }
-
-  // Read each running session's visible screen to tell what Claude is doing.
-  // "esc to interrupt" is shown in the status line only while a turn is running;
-  // a selection prompt means it is waiting for someone to answer.
+  // Claude Code tracks each session's status itself (busy, waiting for input,
+  // idle); `claude agents --json` lists the live ones by their --name.
   async scanStates() {
+    const r = await run('claude', ['agents', '--json'], { allowFail: true, cwd: this.home, env: this.sessionEnv(), timeout: 15_000 });
+    let list;
+    try { list = JSON.parse(r.stdout); } catch { return; }
     const next = new Map();
-    for (const name of this.live.keys()) {
-      if (name.startsWith('_')) continue;
-      const r = await this.tmux(['capture-pane', '-p', '-J', '-t', `=${name}:`], { allowFail: true });
-      if (r.code !== 0) continue;
-      const tail = r.stdout.trimEnd().split('\n').slice(-12).join('\n');
-      let st = 'idle';
-      if (/esc to interrupt/i.test(tail)) st = 'working';
-      else if (/(Enter|↵) to (confirm|select|submit|choose|continue)|Esc to (cancel|close|exit|go back|skip)|Do you want to /i.test(tail)) st = 'waiting';
-      next.set(name, st);
+    for (const a of Array.isArray(list) ? list : []) {
+      if (!a?.name || !this.live.has(a.name)) continue;
+      next.set(a.name, a.status === 'busy' ? 'working' : a.status === 'waiting' ? 'waiting' : 'idle');
     }
-    this.screen = next;
+    this.states = next;
   }
 
   // Look for the Remote Control link Claude prints, so the UI can deep-link to claude.ai.

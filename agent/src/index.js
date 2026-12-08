@@ -160,14 +160,8 @@ The host's Docker daemon is available (\`docker\`, \`docker compose\`, \`docker 
 - \`fleet update\` updates this node's agent (every session here restarts and resumes).
 - \`fleet server-update\` updates the central control plane (web UI) from its GitHub image.
 
-## Talking to other sessions
-Use the \`fleet\` command to coordinate with sessions on this node and on other nodes:
-
-- \`fleet ls\` — list every node and session in the fleet
-- \`fleet send <node>/<session> "message"\` — deliver a message into another session's prompt (\`<session>\` alone means this node)
-- \`fleet whoami\` — print your own address
-
-Messages you receive arrive as a prompt starting with \`[fleet message from <node>/<session>]\`. Reply with \`fleet send\` when an answer is expected.
+## Other sessions
+Every session in the fleet, on this node and on the others, runs Claude Code with Remote Control, so Claude Code's own cross-session messaging reaches all of them: \`ListAgents\` shows who is there and whether they are busy, \`SendMessage\` talks to them. A session's name is its project folder's name.
 ${config.claudeMd ? `\n## Fleet-wide instructions\n${config.claudeMd}\n` : ''}`;
   try {
     fs.mkdirSync('/etc/claude-code', { recursive: true });
@@ -235,8 +229,6 @@ const handlers = {
   'session.stop': (p) => sessions.stop(p.name),
   'session.restart': (p) => sessions.restart(p.name),
   'session.remove': (p) => sessions.remove(p.name),
-  'session.send': (p) => sessions.send(p.name, String(p.text || ''), p.enter !== false),
-  'session.capture': (p) => sessions.capture(p.name, p.lines),
   'session.update': (p) => sessions.update(p.name, p),
   'workspace.list': () => sessions.workspaceList(),
   'workspace.delete': (p) => sessions.deleteFolder(p.folder, { history: !!p.history }),
@@ -464,15 +456,8 @@ function startLocalApi() {
       let body = '';
       for await (const c of req) body += c;
       const p = body ? JSON.parse(body) : {};
-      if (req.url === '/whoami') return reply(200, { node: config.nodeName, session: p.session || null });
-      if (req.url === '/ls') return reply(200, await request('fleet.list', {}));
       if (req.url === '/update') return reply(200, { result: await selfUpdate() });
       if (req.url === '/server-update') return reply(200, { result: await request('fleet.serverUpdate', { from: p.from || 'shell' }) });
-      if (req.url === '/send') {
-        let to = String(p.to || '');
-        if (to && !to.includes('/')) to = `${config.nodeName}/${to}`;
-        return reply(200, await request('fleet.send', { to, body: p.body, from: p.from || 'shell' }));
-      }
       reply(404, { error: 'not found' });
     } catch (e) {
       reply(500, { error: e.message });
@@ -496,7 +481,7 @@ async function main() {
   }, 5000);
   setInterval(async () => {
     try { await sessions.refresh(); await sessions.scanStates(); sessions.report(); } catch {}
-  }, 2000);
+  }, 3000);
   setInterval(() => { sessions.reconcile().catch(() => {}); }, 15_000);
   setInterval(() => { sessions.scanRemoteUrls().then(() => sessions.report()).catch(() => {}); }, 10_000);
   setInterval(() => { if (connected) refreshInfo().catch(() => {}); }, 10 * 60_000);

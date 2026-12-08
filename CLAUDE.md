@@ -12,14 +12,14 @@ secrets, people) live in `CLAUDE.local.md`, which is gitignored.
 | Path | What |
 |---|---|
 | `server/src/index.js` | Express app: auth, enrollment, REST API, RPC allowlist, settings, self-update, canonical-host redirect, `/download/android` |
-| `server/src/hub.js` | WebSocket hub: agent connections, UI connections, terminal channels with flow control, messaging between sessions, metrics history, agent update tracking |
+| `server/src/hub.js` | WebSocket hub: agent connections, UI connections, terminal channels with flow control, requests from the `fleet` CLI, metrics history, agent update tracking |
 | `server/src/updates.js` | Update status: compares each image's `FLEET_BUILD_SHA` with the newest successful `images.yml` run on `main` (GitHub compare API) and Claude Code with npm latest. 2 min cache |
 | `server/src/docker.js` | Docker Engine API over the socket; `composeUpdate` recreates the server from a helper container |
 | `server/src/db.js`, `auth.js` | SQLite (better-sqlite3) schema, settings, events; scrypt password, session cookies (sha256 of token stored) |
 | `server/public/` | Vanilla-JS SPA, no build step. `app.js` shell/router/drawer, `views.js` pages and dialogs, `updates.js` update UI, `resources.js` metrics UI, `terminal.js` xterm, `lib.js` `h()` DOM helper |
 | `agent/src/index.js` | Agent: enrollment, hub connection, RPC handlers, terminals (node-pty to tmux), config apply (writes `~/.fleet/env`, git config, managed `/etc/claude-code/CLAUDE.md`), self-update, local API at `~/.fleet/agent.sock` |
-| `agent/src/sessions.js` | Session lifecycle in tmux (`tmux -L fleet`), workspace folders, GitHub repo create/clone, state detection from the screen, startup-dialog guard |
-| `agent/bin/fleet` | CLI inside sessions: `ls`, `send`, `whoami`, `update`, `server-update` |
+| `agent/src/sessions.js` | Session lifecycle in tmux (`tmux -L fleet`), workspace folders, GitHub repo create/clone, session status from `claude agents --json`, startup-dialog guard |
+| `agent/bin/fleet` | CLI inside sessions: `update`, `server-update` |
 | `agent/bin/fleet-session` | Launches `claude --dangerously-skip-permissions --remote-control ... [--continue]` |
 | `install.sh` | Worker installer: writes `.env` + `docker-compose.yml` into the install dir, Tailscale sidecar or host network, GPU, host Docker. Also installs the `fleet-worker` helper |
 | `deploy/unraid/docker-compose.yml` | Control plane compose for an Unraid host behind a reverse proxy |
@@ -39,8 +39,12 @@ RPC allowlist.
 - Grid children need `min-width: 0` (already global for `.grid > *`) or long text overflows on phones.
 - Every UI change must work at phone width (390px): no horizontal scroll, the drawer, the terminal keybar.
 - Colors in the resources UI mean risk, not load (a GPU at 100% is fine; VRAM at 99% is not).
-- Session state comes from the visible screen, not tmux activity: `esc to interrupt` means working;
-  `Enter to confirm/select`, `Esc to cancel/close` or `Do you want to` means waiting for input.
+- **Don't rebuild what Claude Code already does.** Fleet provisions machines and keeps sessions
+  running. Session messaging (`ListAgents`/`SendMessage`, across nodes via Remote Control), phone
+  access, push notifications and session status come from Claude Code. Check `claude --help`, its
+  subcommands and the docs before adding a feature that touches sessions.
+- Session state is Claude Code's own (`claude agents --json`: `busy`/`waiting`/`idle`), matched by
+  the session's `--name`.
 - Claude Code start-up dialogs block unattended sessions. The agent pre-seeds `~/.claude.json`
   flags and `guardStartup` presses Esc on known dialogs for 60s. When a new Claude Code release
   adds a dialog, extend that list rather than prompting the user.
@@ -73,7 +77,7 @@ The Android app only needs rebuilding when `android/` changes: `android/build-ap
   throwaway session row it deletes afterwards, so no password is needed. Write focused scripts next
   to it (import from `qa/lib.mjs`) for the feature you changed, and look at the screenshots with Read.
 - Agent behaviour: `docker exec -u dev claude-fleet-agent tmux -L fleet capture-pane -p -t <session>`
-  shows what a session's screen looks like.
+  shows what a session's screen looks like; `claude agents --json` inside the container shows status.
 - Unreleased agent/server changes can be tested before pushing by building the image locally with the
   same tag (`docker build -t ghcr.io/uiyunkim-git/claude-fleet-agent:latest agent`) and
   `docker compose up -d` (no pull) in the install dir. CI's image replaces it on the next update.
