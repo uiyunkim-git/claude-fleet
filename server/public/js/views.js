@@ -66,17 +66,17 @@ function sessionMenu(btn, n, s) {
   ].filter(Boolean));
 }
 
-function sessionRow(n, s, { showNode = true } = {}) {
+function sessionRow(n, s, { showNode = true, compact = false } = {}) {
   const more = h('button.btn.ghost.sm.icon', { title: 'More', onclick: (e) => { e.preventDefault(); sessionMenu(more, n, s); } }, icon('more'));
   return h('div.list-item',
     stateDot(s),
     h('div.main-col',
-      h('div.title', h('a.ellipsis', { href: sessionHref(n, s) }, s.name), showNode && h('span.faint.small.nowrap', `on ${n.name}`)),
-      h('div.sub.ellipsis', `/workspace/${s.folder}`, s.model ? ` · ${s.model}` : '', s.lastActivity ? ` · active ${ago(s.lastActivity)}` : '')),
-    h('div.hide-sm', stateBadge(s)),
+      h('div.title', h('a.ellipsis', { href: sessionHref(n, s) }, s.name), showNode && !compact && h('span.faint.small.nowrap', `on ${n.name}`)),
+      h('div.sub.ellipsis', compact ? `${n.name} · ${s.state}` : `/workspace/${s.folder}`, !compact && s.model ? ` · ${s.model}` : '', s.lastActivity ? ` · active ${ago(s.lastActivity)}` : '')),
+    !compact && h('div.hide-sm', stateBadge(s)),
     h('div.actions',
       s.remoteUrl && h('a.btn.ghost.sm.icon', { href: s.remoteUrl, target: '_blank', rel: 'noopener', title: 'Open in claude.ai (Remote Control)' }, icon('external')),
-      h('a.btn.sm', { href: sessionHref(n, s) }, icon('terminal'), h('span.hide-sm', 'Open')),
+      h('a.btn.sm', { href: sessionHref(n, s), title: 'Open terminal' }, icon('terminal'), !compact && h('span.hide-sm', 'Open')),
       more));
 }
 
@@ -222,7 +222,7 @@ export function overview() {
     if (!store.loaded) { mount(nodesEl, h('div.card', loading())); return; }
     mount(nodesEl, nodes.length ? nodes.map(nodeCard) : h('div.card', empty('server', 'No workers yet', 'Install the agent on a machine with one command and it shows up here.', h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add a worker'))));
     const sorted = [...all].sort((a, b) => (b.running - a.running) || (b.lastActivity || 0) - (a.lastActivity || 0)).slice(0, 12);
-    mount(sessionsEl, sorted.length ? sorted.map((s) => sessionRow(s.node, s)) : empty('terminal', 'No sessions', 'Create a session to start Claude Code in a project folder.', h('button.btn.primary', { onclick: () => newSessionDialog() }, icon('plus'), 'New session')));
+    mount(sessionsEl, sorted.length ? sorted.map((s) => sessionRow(s.node, s, { compact: true })) : empty('terminal', 'No sessions', 'Create a session to start Claude Code in a project folder.', h('button.btn.primary', { onclick: () => newSessionDialog() }, icon('plus'), 'New session')));
   };
   return { el, update, dispose: () => clearInterval(t) };
 }

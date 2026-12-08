@@ -152,7 +152,27 @@ export class Sessions {
     log(`started session ${name} in ${dir}`);
     await this.refresh();
     this.report(true);
+    this.guardStartup(name);
     return true;
+  }
+
+  // Claude Code adds one-off startup dialogs ("try the new renderer?", "make auto
+  // mode the default?") that would leave an unattended session waiting forever.
+  // For the first minute after a start, answer any such dialog with Esc ("not now").
+  // The bypass-permissions confirmation is excluded: Esc there would exit claude.
+  async guardStartup(name) {
+    let presses = 0;
+    for (let t = 0; t < 60_000 && presses < 5; t += 2500) {
+      await new Promise((r) => setTimeout(r, 2500));
+      const r = await this.tmux(['capture-pane', '-p', '-J', '-t', `=${name}:`], { allowFail: true });
+      if (r.code !== 0) return;
+      const screen = r.stdout;
+      if (!/Enter to confirm\s*·\s*Esc to \w+/.test(screen)) continue;
+      if (/Bypass Permissions mode|trust (this|the files)|Paste code here/i.test(screen)) continue;
+      presses++;
+      log(`dismissing startup dialog in ${name}: ${screen.split('\n').map((l) => l.trim()).find((l) => /\?$/.test(l)) || '(unknown)'}`);
+      await this.tmux(['send-keys', '-t', `=${name}:`, 'Escape'], { allowFail: true });
+    }
   }
 
   async stop(name, { keepDesired = false } = {}) {
@@ -247,6 +267,7 @@ export class Sessions {
         for (const k of ['hasCompletedOnboarding', 'hasSeenAutoDefaultNudge']) {
           if (!j[k]) { j[k] = true; changed = true; }
         }
+        if (!(j.fullscreenUpsellSeenCount >= 99)) { j.fullscreenUpsellSeenCount = 99; changed = true; }
         j.projects = j.projects || {};
         const p = (j.projects[dir] = j.projects[dir] || {});
         if (!p.hasTrustDialogAccepted) { p.hasTrustDialogAccepted = true; changed = true; }
