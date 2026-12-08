@@ -27,8 +27,8 @@ const usage = `usage:
       --new-repo [--public]               create a new GitHub repository (private by default)
       --folder <path>                     folder under /workspace (default: <name>)
       --model <model>                     model for this session (default: the node's)
-  fleet start <node>/<name>             start a stopped session
-  fleet stop <node>/<name>              stop a session (folder and conversation are kept)
+  fleet start [<node>/]<name>           start a stopped session (the node is found if the name is unique)
+  fleet stop [<node>/]<name>            stop a session (folder and conversation are kept)
   fleet update                          pull the latest agent image and restart this node's agent
                                         (every session on the node restarts and resumes)
   fleet server-update                   update the central control plane (web UI) to the latest image`;
@@ -59,10 +59,10 @@ const usage = `usage:
       const s = r.result || {};
       console.log(`created ${node}/${s.name} in /workspace/${s.folder}${s.github ? ` (github.com/${s.github})` : ''}; it shows up in ListAgents once Claude has started`);
     } else if (cmd === 'start' || cmd === 'stop') {
-      const m = /^([^/\s]+)\/([^/\s]+)$/.exec(rest[0] || '');
+      const m = /^(?:([^/\s]+)\/)?([^/\s]+)$/.exec(rest[0] || '');
       if (!m || rest.length !== 1) { console.error(usage); process.exit(2); }
-      await call('/session', { action: cmd, node: m[1], args: { name: m[2] }, from: me || 'shell' });
-      console.log(`${cmd === 'start' ? 'started' : 'stopped'} ${m[1]}/${m[2]}`);
+      await call('/session', { action: cmd, node: m[1] || null, args: { name: m[2] }, from: me || 'shell' });
+      console.log(`${cmd === 'start' ? 'started' : 'stopped'} ${m[1] ? `${m[1]}/` : ''}${m[2]}`);
     } else if (cmd === 'update') {
       const r = await call('/update');
       console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);

@@ -229,10 +229,17 @@ export class Hub {
         const action = String(params.action || '');
         if (!['create', 'start', 'stop'].includes(action)) throw new Error(`unknown session action ${action}`);
         const rows = this.stmts.nodes.all();
-        const want = String(params.node || '').toLowerCase();
-        const node = rows.find((r) => r.name.toLowerCase() === want);
-        if (!node) throw new Error(`unknown node "${params.node}" (nodes: ${rows.map((r) => r.name).join(', ')})`);
         const args = params.args || {};
+        let node;
+        if (params.node) {
+          node = rows.find((r) => r.name.toLowerCase() === String(params.node).toLowerCase());
+          if (!node) throw new Error(`unknown node "${params.node}" (nodes: ${rows.map((r) => r.name).join(', ')})`);
+        } else {
+          // start/stop by session name alone: find the node that has it
+          const has = rows.filter((r) => { try { return JSON.parse(r.sessions || '[]').some((s) => s.name === args.name); } catch { return false; } });
+          if (has.length !== 1) throw new Error(has.length ? `${args.name} exists on ${has.map((r) => r.name).join(' and ')}; use <node>/<name>` : `no session named ${args.name}`);
+          node = has[0];
+        }
         const result = await this.rpc(node.id, `session.${action}`, args, action === 'create' ? 300_000 : RPC_TIMEOUT);
         const text = `${self.name}/${params.from || '?'} ${{ create: 'created', start: 'started', stop: 'stopped' }[action]} session ${node.name}/${args.name}`;
         this.db.event('info', node.id, text);

@@ -459,7 +459,7 @@ function startLocalApi() {
       if (req.url === '/update') return reply(200, { result: await selfUpdate() });
       if (req.url === '/server-update') return reply(200, { result: await request('fleet.serverUpdate', { from: p.from || 'shell' }) });
       if (req.url === '/session') {
-        const params = { action: p.action, node: p.node || config.nodeName, args: p.args || {}, from: p.from || 'shell' };
+        const params = { action: p.action, node: p.node || null, args: p.args || {}, from: p.from || 'shell' };
         return reply(200, { result: await request('fleet.session', params, p.action === 'create' ? 310_000 : 40_000) });
       }
       reply(404, { error: 'not found' });
