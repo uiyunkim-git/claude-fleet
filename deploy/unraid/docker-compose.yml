@@ -6,6 +6,8 @@
 #   TAILSCALE_IP=100.66.178.80
 #   FLEET_SERVER_DIR=/mnt/user/appdata/claude-fleet   (this folder; enables self-update)
 #   PROXY_NETWORK=proxy   (Docker network of your reverse proxy, e.g. Nginx Proxy Manager)
+#   FLEET_CANONICAL_URL=https://agent.example.com   (browsers are redirected here)
+#   FLEET_SECURE_COOKIE=1   (when served over HTTPS)
 #   DOCKER_GID=281   (group that owns /var/run/docker.sock: stat -c %g /var/run/docker.sock)
 name: claude-fleet-central
 services:
@@ -20,6 +22,8 @@ services:
       FLEET_TS_AUTHKEY: ${FLEET_TS_AUTHKEY:-}
       FLEET_PUBLIC_URL: ${FLEET_PUBLIC_URL}
       FLEET_SERVER_DIR: ${FLEET_SERVER_DIR:-}
+      FLEET_SECURE_COOKIE: ${FLEET_SECURE_COOKIE:-0}
+      FLEET_CANONICAL_URL: ${FLEET_CANONICAL_URL:-}
     volumes:
       - ./data:/data
       # host Docker, used only to update this control plane from a helper container
