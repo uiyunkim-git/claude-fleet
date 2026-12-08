@@ -380,11 +380,11 @@ async function onMessage(msg) {
   }
 }
 
-function request(method, params) {
+function request(method, params, timeout = 30_000) {
   if (!connected) return Promise.reject(new Error('not connected to the fleet server'));
   const id = Math.random().toString(36).slice(2);
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => { pendingReq.delete(id); reject(new Error('timeout')); }, 30_000);
+    const t = setTimeout(() => { pendingReq.delete(id); reject(new Error('timeout')); }, timeout);
     pendingReq.set(id, { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } });
     send({ t: 'req', id, method, params });
   });
@@ -458,6 +458,10 @@ function startLocalApi() {
       const p = body ? JSON.parse(body) : {};
       if (req.url === '/update') return reply(200, { result: await selfUpdate() });
       if (req.url === '/server-update') return reply(200, { result: await request('fleet.serverUpdate', { from: p.from || 'shell' }) });
+      if (req.url === '/session') {
+        const params = { action: p.action, node: p.node || config.nodeName, args: p.args || {}, from: p.from || 'shell' };
+        return reply(200, { result: await request('fleet.session', params, p.action === 'create' ? 310_000 : 40_000) });
+      }
       reply(404, { error: 'not found' });
     } catch (e) {
       reply(500, { error: e.message });

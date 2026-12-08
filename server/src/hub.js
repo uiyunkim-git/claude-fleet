@@ -224,6 +224,21 @@ export class Hub {
       case 'fleet.serverUpdate':
         if (!this.serverUpdate) throw new Error('control plane self-update is not configured');
         return this.serverUpdate(`${self.name}/${params.from || '?'}`);
+      case 'fleet.session': {
+        // `fleet new|start|stop` from a session: create or run a session on any node.
+        const action = String(params.action || '');
+        if (!['create', 'start', 'stop'].includes(action)) throw new Error(`unknown session action ${action}`);
+        const rows = this.stmts.nodes.all();
+        const want = String(params.node || '').toLowerCase();
+        const node = rows.find((r) => r.name.toLowerCase() === want);
+        if (!node) throw new Error(`unknown node "${params.node}" (nodes: ${rows.map((r) => r.name).join(', ')})`);
+        const args = params.args || {};
+        const result = await this.rpc(node.id, `session.${action}`, args, action === 'create' ? 300_000 : RPC_TIMEOUT);
+        const text = `${self.name}/${params.from || '?'} ${{ create: 'created', start: 'started', stop: 'stopped' }[action]} session ${node.name}/${args.name}`;
+        this.db.event('info', node.id, text);
+        this.broadcast({ t: 'event', nodeId: node.id, level: 'info', text, ts: Date.now() });
+        return result;
+      }
       default:
         throw new Error(`unknown method ${method}`);
     }

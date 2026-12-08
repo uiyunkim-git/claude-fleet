@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// fleet: manage this claude-fleet install from inside a session (via the local agent).
+// fleet: create and run sessions and update claude-fleet from inside a session (via the local agent).
 // Sessions talk to each other with Claude Code's own ListAgents/SendMessage tools.
 const http = require('node:http');
 const path = require('node:path');
@@ -22,14 +22,48 @@ function call(route, body) {
 }
 
 const usage = `usage:
+  fleet new <node> <name> [options]     create a session on a node and start it
+      --repo <owner/repo|git url>         clone this repository into the folder
+      --new-repo [--public]               create a new GitHub repository (private by default)
+      --folder <path>                     folder under /workspace (default: <name>)
+      --model <model>                     model for this session (default: the node's)
+  fleet start <node>/<name>             start a stopped session
+  fleet stop <node>/<name>              stop a session (folder and conversation are kept)
   fleet update                          pull the latest agent image and restart this node's agent
                                         (every session on the node restarts and resumes)
   fleet server-update                   update the central control plane (web UI) to the latest image`;
 
 (async () => {
-  const [cmd] = process.argv.slice(2);
+  const [cmd, ...rest] = process.argv.slice(2);
   try {
-    if (cmd === 'update') {
+    if (cmd === 'new') {
+      const pos = [];
+      const opt = {};
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (a === '--new-repo' || a === '--public') opt[a.slice(2)] = true;
+        else if (['--repo', '--folder', '--model'].includes(a)) {
+          if (rest[i + 1] === undefined) throw new Error(`${a} needs a value`);
+          opt[a.slice(2)] = rest[++i];
+        } else if (a.startsWith('--')) throw new Error(`unknown option ${a}`);
+        else pos.push(a);
+      }
+      if (pos.length !== 2) { console.error(usage); process.exit(2); }
+      if (opt.repo && opt['new-repo']) throw new Error('use either --repo or --new-repo');
+      const [node, name] = pos;
+      const args = { name, folder: opt.folder || name, start: true };
+      if (opt.repo) args.git = opt.repo;
+      if (opt['new-repo']) args.github = { mode: 'new', visibility: opt.public ? 'public' : 'private' };
+      if (opt.model) args.model = opt.model;
+      const r = await call('/session', { action: 'create', node, args, from: me || 'shell' });
+      const s = r.result || {};
+      console.log(`created ${node}/${s.name} in /workspace/${s.folder}${s.github ? ` (github.com/${s.github})` : ''}; it shows up in ListAgents once Claude has started`);
+    } else if (cmd === 'start' || cmd === 'stop') {
+      const m = /^([^/\s]+)\/([^/\s]+)$/.exec(rest[0] || '');
+      if (!m || rest.length !== 1) { console.error(usage); process.exit(2); }
+      await call('/session', { action: cmd, node: m[1], args: { name: m[2] }, from: me || 'shell' });
+      console.log(`${cmd === 'start' ? 'started' : 'stopped'} ${m[1]}/${m[2]}`);
+    } else if (cmd === 'update') {
       const r = await call('/update');
       console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);
     } else if (cmd === 'server-update') {

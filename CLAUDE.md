@@ -19,7 +19,7 @@ secrets, people) live in `CLAUDE.local.md`, which is gitignored.
 | `server/public/` | Vanilla-JS SPA, no build step. `app.js` shell/router/drawer, `views.js` pages and dialogs, `updates.js` update UI, `resources.js` metrics UI, `terminal.js` xterm, `lib.js` `h()` DOM helper |
 | `agent/src/index.js` | Agent: enrollment, hub connection, RPC handlers, terminals (node-pty to tmux), config apply (writes `~/.fleet/env`, git config, managed `/etc/claude-code/CLAUDE.md`), self-update, local API at `~/.fleet/agent.sock` |
 | `agent/src/sessions.js` | Session lifecycle in tmux (`tmux -L fleet`), workspace folders, GitHub repo create/clone, session status from `claude agents --json`, startup-dialog guard |
-| `agent/bin/fleet` | CLI inside sessions: `update`, `server-update` |
+| `agent/bin/fleet` | CLI inside sessions: `new`, `start`, `stop` (sessions on any node, via the hub's `fleet.session` request), `update`, `server-update` |
 | `agent/bin/fleet-session` | Launches `claude --dangerously-skip-permissions --remote-control ... [--continue]` |
 | `install.sh` | Worker installer: writes `.env` + `docker-compose.yml` into the install dir, Tailscale sidecar or host network, GPU, host Docker. Also installs the `fleet-worker` helper |
 | `deploy/unraid/docker-compose.yml` | Control plane compose for an Unraid host behind a reverse proxy |
