@@ -371,7 +371,22 @@ export function auxTerminal(nodeId, kind) {
 
 export function nodes() {
   const grid = h('div.grid.nodes');
-  const el = page(pageHead('Nodes', 'Machines running the claude-fleet agent, connected over Tailscale.', h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add worker')), grid);
+  const updateAll = async (btn) => {
+    const online = store.nodes.filter((n) => n.online);
+    if (!online.length) return toast('No online nodes', 'err');
+    const ok = await confirmDialog({
+      title: `Update all ${online.length} online node${online.length > 1 ? 's' : ''}?`,
+      text: 'Each node pulls the latest worker image from GitHub and recreates its agent container. Every session restarts and resumes its conversation; anything Claude is doing right now is interrupted.',
+      confirm: 'Update all',
+    });
+    if (!ok) return;
+    const res = await Promise.allSettled(online.map((n) => rpc(n.id, 'node.update')));
+    const failed = res.map((r, i) => r.status === 'rejected' ? `${online[i].name}: ${r.reason.message}` : null).filter(Boolean);
+    failed.length ? toast(`Update failed on ${failed.join('; ')}`, 'err', 10000) : toast('Update started on every online node; they reconnect in about a minute');
+  };
+  const el = page(pageHead('Nodes', 'Machines running the claude-fleet agent, connected over Tailscale.',
+    h('button.btn', { onclick: (e) => updateAll(e.currentTarget) }, icon('download'), 'Update all'),
+    h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add worker')), grid);
   return {
     el,
     update: (k) => {
@@ -430,6 +445,10 @@ export function nodeView(nodeId) {
     const more = h('button.btn.icon', { title: 'More', onclick: () => popupMenu(more, [
       { label: 'Rename node…', icon: 'edit', run: () => renameNode(n) },
       { label: 'Refresh info', icon: 'refresh', run: () => rpc(n.id, 'node.refresh').then(() => toast('Refreshed')).catch((e) => toast(e.message, 'err')) },
+      { label: 'Update agent…', icon: 'download', run: async () => {
+        if (!(await confirmDialog({ title: `Update the agent on ${n.name}?`, text: 'Pulls the latest worker image from GitHub and recreates the agent container. Every session on this node restarts and resumes its conversation; anything Claude is doing right now is interrupted.', confirm: 'Update agent' }))) return;
+        rpc(n.id, 'node.update').then(() => toast('Update started; the node reconnects in about a minute')).catch((e) => toast(e.message, 'err', 8000));
+      } },
       { label: 'Update Claude Code', icon: 'download', run: () => { toast('Updating Claude Code…'); rpc(n.id, 'claude.update').then(() => toast('Claude Code updated; restart sessions to use it')).catch((e) => toast(e.message, 'err', 8000)); } },
       '-',
       { label: 'Remove node', icon: 'trash', danger: true, run: () => removeNode(n) },

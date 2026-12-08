@@ -134,6 +134,12 @@ You are running inside a claude-fleet worker container on node **${config.nodeNa
 - GPUs on this node (if any) are available directly; check with \`nvidia-smi\`.
 - Files outside \`/workspace\` and \`$HOME\` are reset when the container image is updated; keep anything that matters in your project folder.
 
+## Host Docker
+The host's Docker daemon is available (\`docker\`, \`docker compose\`, \`docker buildx\`). Containers you start run on the host, next to this one.
+- Bind mounts are resolved on the host. Your workspace is also mounted at its host path, **${process.env.FLEET_HOST_WORKSPACE || '/workspace'}**, so use that path for \`-v\`: e.g. \`docker run -v "${process.env.FLEET_HOST_WORKSPACE || '/workspace'}/<project>:/app" ...\` (\`/workspace\` does not exist on the host).
+- Don't stop or remove \`claude-fleet-agent\`${process.env.FLEET_NETWORK_MODE === 'sidecar' ? ' or `claude-fleet-tailscale`' : ''}: every session on this node runs inside it. Run \`fleet update\` to update it safely.
+- Other containers on this host may belong to other people or services. Leave them alone unless asked.
+
 ## Talking to other sessions
 Use the \`fleet\` command to coordinate with sessions on this node and on other nodes:
 
@@ -223,9 +229,27 @@ const handlers = {
     return 'updated';
   },
   'node.refresh': () => refreshInfo(),
+  'node.update': () => selfUpdate(),
   'claude.login.start': () => loginStart(),
   'claude.login.submit': (p) => loginSubmit(String(p.code || '')),
 };
+
+// ---------- self-update ----------
+// The agent can't recreate its own container from inside it (the process doing
+// the work would be killed mid-way), so a short-lived helper container runs
+// `docker compose pull && up -d` in the install dir on the host.
+async function selfUpdate() {
+  const base = process.env.FLEET_INSTALL_DIR;
+  const image = process.env.FLEET_IMAGE;
+  if (!base || !image) throw new Error('this node was installed without self-update support; re-run install.sh');
+  if (!fs.existsSync('/var/run/docker.sock')) throw new Error('host Docker is not available in this container');
+  await run('docker', ['rm', '-f', 'claude-fleet-updater'], { allowFail: true });
+  const script = 'sleep 3; { date; docker compose pull && docker compose up -d --remove-orphans && docker image prune -f; echo "exit=$?"; } >> update.log 2>&1';
+  await run('docker', ['run', '-d', '--rm', '--name', 'claude-fleet-updater', '--entrypoint', 'sh',
+    '-v', '/var/run/docker.sock:/var/run/docker.sock', '-v', `${base}:${base}`, '-w', base, image, '-c', script], { timeout: 60_000 });
+  send({ t: 'event', level: 'info', text: `${config.nodeName}: updating agent (pulling ${image}); sessions restart in a moment` });
+  return 'update started';
+}
 
 // ---------- Claude sign-in without a terminal (works on phones) ----------
 // `claude auth login` prints an OAuth URL and waits for the code. Every attempt
@@ -401,6 +425,7 @@ function startLocalApi() {
       const p = body ? JSON.parse(body) : {};
       if (req.url === '/whoami') return reply(200, { node: config.nodeName, session: p.session || null });
       if (req.url === '/ls') return reply(200, await request('fleet.list', {}));
+      if (req.url === '/update') return reply(200, { result: await selfUpdate() });
       if (req.url === '/send') {
         let to = String(p.to || '');
         if (to && !to.includes('/')) to = `${config.nodeName}/${to}`;

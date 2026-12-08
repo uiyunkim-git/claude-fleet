@@ -14,7 +14,7 @@ BRANCH="${FLEET_BRANCH:-main}"
 IMAGE="${FLEET_IMAGE:-ghcr.io/uiyunkim-git/claude-fleet-agent:latest}"
 TS_IMAGE="tailscale/tailscale:stable"
 
-SERVER="" TOKEN="" TS_KEY="" NAME="" WORKSPACE="" GPU="auto" NET="auto" BASE="" BUILD=0 YES=1
+SERVER="" TOKEN="" TS_KEY="" NAME="" WORKSPACE="" GPU="auto" NET="auto" BASE="" BUILD=0 YES=1 HOST_DOCKER=1
 
 c_b=$'\033[1m' c_d=$'\033[2m' c_g=$'\033[32m' c_y=$'\033[33m' c_r=$'\033[31m' c_0=$'\033[0m'
 [ -t 1 ] || { c_b=; c_d=; c_g=; c_y=; c_r=; c_0=; }
@@ -39,6 +39,7 @@ Optional:
   --dir DIR            install dir (default /opt/claude-fleet, Unraid: /mnt/user/appdata/claude-fleet-worker)
   --image IMAGE        agent image (default $IMAGE)
   --build              build the agent image from source instead of pulling it
+  --no-host-docker     don't give sessions the host's Docker daemon
 EOF
 }
 
@@ -54,6 +55,7 @@ while [ $# -gt 0 ]; do
     --dir) BASE="$2"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
     --build) BUILD=1; shift ;;
+    --no-host-docker) HOST_DOCKER=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown option: $1 (see --help)" ;;
   esac
@@ -250,6 +252,8 @@ EOF
       FLEET_HOST_OS: \${FLEET_HOST_OS}
       FLEET_HOST_WORKSPACE: \${FLEET_WORKSPACE_DIR}
       FLEET_NETWORK_MODE: \${FLEET_NETWORK_MODE}
+      FLEET_INSTALL_DIR: "$BASE"
+      FLEET_IMAGE: \${FLEET_IMAGE}
       PUID: \${PUID}
       PGID: \${PGID}
       NVIDIA_VISIBLE_DEVICES: "$( [ "$GPU_MODE" = runtime ] && echo all || echo void )"
@@ -258,6 +262,13 @@ EOF
       - \${FLEET_WORKSPACE_DIR}:/workspace
       - ./home:/home/dev
       - ./agent:/etc/fleet/agent
+$(if [ "$HOST_DOCKER" = 1 ]; then
+  # Host Docker for sessions. The workspace and the install dir are also mounted
+  # at their host paths, so bind mounts and "docker compose" resolve on the host.
+  echo "      - /var/run/docker.sock:/var/run/docker.sock"
+  [ "$WORKSPACE" != /workspace ] && echo "      - $WORKSPACE:$WORKSPACE"
+  echo "      - $BASE:$BASE"
+fi)
     shm_size: 16gb
     ulimits:
       memlock: -1

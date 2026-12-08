@@ -27,7 +27,9 @@ const usage = `usage:
   fleet send <node>/<session> <text>    send a message into another session's prompt
   fleet send <session> <text>           ... on this node
   fleet send <target> -                 read the message from stdin
-  fleet whoami                          print this session's address`;
+  fleet whoami                          print this session's address
+  fleet update                          pull the latest agent image and restart this node's agent
+                                        (every session on the node restarts and resumes)`;
 
 (async () => {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -46,6 +48,9 @@ const usage = `usage:
       if (body === '-') body = await readStdin();
       const r = await call('/send', { to, body, from: me || 'shell' });
       console.log(`delivered to ${r.to_addr}`);
+    } else if (cmd === 'update') {
+      const r = await call('/update');
+      console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);
     } else if (cmd === 'whoami') {
       const r = await call('/whoami', { session: me });
       console.log(`${r.node}/${r.session || '(not in a fleet session)'}`);

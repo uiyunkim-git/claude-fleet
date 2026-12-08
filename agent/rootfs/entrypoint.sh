@@ -30,6 +30,17 @@ RC
   chown "$PUID:$PGID" /home/dev/.bashrc /home/dev/.profile 2>/dev/null || true
 fi
 
+# Host Docker: join whatever group owns the mounted socket, so sessions can drive it.
+if [ -S /var/run/docker.sock ]; then
+  SOCK_GID=$(stat -c %g /var/run/docker.sock)
+  if [ "$SOCK_GID" = 0 ]; then
+    chmod g+rw /var/run/docker.sock 2>/dev/null || true; usermod -aG root dev
+  else
+    getent group "$SOCK_GID" >/dev/null || groupadd -g "$SOCK_GID" docker-host
+    usermod -aG "$(getent group "$SOCK_GID" | cut -d: -f1)" dev
+  fi
+fi
+
 # Make the GPU device nodes usable by dev (nvidia runtime creates them root-owned).
 for d in /dev/nvidia*; do [ -e "$d" ] && chmod a+rw "$d" 2>/dev/null || true; done
 

@@ -169,7 +169,7 @@ api.delete('/nodes/:id', wrap((req, res) => {
 const RPC_ALLOWED = new Set([
   'session.create', 'session.start', 'session.stop', 'session.restart', 'session.remove',
   'session.send', 'session.capture', 'session.update',
-  'workspace.list', 'workspace.delete', 'claude.status', 'claude.logout', 'node.refresh', 'claude.update', 'claude.login.start', 'claude.login.submit',
+  'workspace.list', 'workspace.delete', 'node.update', 'claude.status', 'claude.logout', 'node.refresh', 'claude.update', 'claude.login.start', 'claude.login.submit',
 ]);
 api.post('/nodes/:id/rpc', wrap(async (req, res) => {
   const { method, params } = req.body || {};
