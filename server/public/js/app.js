@@ -25,7 +25,8 @@ function buildShell() {
   const conn = h('span.dot');
   const connText = h('span', 'Connecting…');
   const sidebar = h('aside.sidebar',
-    h('div.brand', h('div.brand-mark', icon('terminal', 16)), h('div', 'Claude Fleet', h('small', 'Agent control plane'))),
+    h('div.brand', h('div.brand-mark', icon('terminal', 16)), h('div', 'Claude Fleet', h('small', 'Agent control plane')),
+      h('button.btn.ghost.icon.nav-close', { 'aria-label': 'Close menu', onclick: () => closeDrawer() }, '✕')),
     h('nav.nav',
       navLink('#/', 'grid', 'Overview'),
       navLink('#/sessions', 'terminal', 'Sessions', 'nav-sessions'),
@@ -40,12 +41,42 @@ function buildShell() {
       h('button.btn.ghost.sm.icon', { title: 'Sign out', onclick: async () => { await api('/logout', { method: 'POST' }).catch(() => {}); disconnect(); location.hash = '#/login'; } }, icon('logout'))));
   const main = h('main.main');
   const topbar = h('div.topbar',
-    h('button.btn.ghost.icon', { onclick: () => root.classList.toggle('nav-open'), 'aria-label': 'Menu' }, icon('menu', 18)),
+    h('button.btn.ghost.icon', { onclick: () => openDrawer(), 'aria-label': 'Menu' }, icon('menu', 18)),
     h('b', 'Claude Fleet'));
   const outlet = h('div', { style: { flex: '1', minHeight: '0', display: 'flex', flexDirection: 'column' } });
   main.append(topbar, outlet);
-  const root = h('div.shell', sidebar, main);
-  root.addEventListener('click', (e) => { if (e.target.closest('a') && innerWidth <= 820) root.classList.remove('nav-open'); });
+  const backdrop = h('div.nav-backdrop', { onclick: () => closeDrawer() });
+  const root = h('div.shell', sidebar, backdrop, main);
+
+  // Mobile drawer. Opening pushes a history entry so the phone's Back button
+  // (and the Android app's) closes it; tapping outside, ✕, Esc or swiping left too.
+  const isOpen = () => root.classList.contains('nav-open');
+  function openDrawer() {
+    if (isOpen()) return;
+    root.classList.add('nav-open');
+    history.pushState({ fleetDrawer: true }, '');
+  }
+  function closeDrawer(thenHash) {
+    if (!isOpen()) { if (thenHash) location.hash = thenHash; return; }
+    root.classList.remove('nav-open');
+    if (history.state?.fleetDrawer) {
+      if (thenHash) addEventListener('popstate', () => { location.hash = thenHash; }, { once: true });
+      history.back();
+    } else if (thenHash) location.hash = thenHash;
+  }
+  addEventListener('popstate', () => { if (isOpen()) root.classList.remove('nav-open'); });
+  addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen()) closeDrawer(); });
+  sidebar.addEventListener('click', (e) => {
+    const a = e.target.closest('a[href^="#"]');
+    if (!a || !isOpen()) return;
+    e.preventDefault();
+    closeDrawer(a.getAttribute('href'));
+  });
+  let touchX = null;
+  sidebar.addEventListener('touchstart', (e) => { touchX = e.touches[0].clientX; }, { passive: true });
+  sidebar.addEventListener('touchmove', (e) => {
+    if (touchX !== null && e.touches[0].clientX - touchX < -60) { touchX = null; closeDrawer(); }
+  }, { passive: true });
 
   const updateNav = () => {
     const hash = location.hash || '#/';
