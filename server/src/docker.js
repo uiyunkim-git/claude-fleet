@@ -32,10 +32,10 @@ async function pull(image) {
 
 // Recreate the compose project in `dir` from a short-lived helper container, so
 // the container being replaced isn't the one doing the work.
-export async function composeUpdate({ dir, helperImage, name }) {
+export async function composeUpdate({ dir, helperImage, name, logFile = 'update.log' }) {
   await pull(helperImage);
   await call('DELETE', `/containers/${name}?force=true`).catch(() => {});
-  const script = 'sleep 3; { date; docker compose pull && docker compose up -d --remove-orphans && docker image prune -f; echo "exit=$?"; } >> update.log 2>&1';
+  const script = 'sleep 3; { date; docker compose pull && docker compose up -d --remove-orphans && docker image prune -f; echo "exit=$?"; } >> ' + logFile + ' 2>&1';
   const c = await call('POST', `/containers/create?name=${name}`, {
     Image: helperImage,
     Entrypoint: ['sh'],

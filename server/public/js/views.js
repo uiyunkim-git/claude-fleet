@@ -1,6 +1,8 @@
 import { h, mount, icon, api, rpc, toast, busy, modal, confirmDialog, popupMenu, copyText, bytes, ago, duration, pct, clock, datetime, meter, stateBadge, stateDot } from './lib.js';
 import { store } from './store.js';
 import { TerminalView, keybar } from './terminal.js';
+import { resourcesPanel, resourcesCompact } from './resources.js';
+import { agentCard, agentChip, agentStatus, controlPlaneCard, updatesBanner, nodesBehind, loadUpdates } from './updates.js';
 
 const page = (...c) => h('div.page', ...c);
 const pageHead = (title, sub, ...actions) => h('div.page-head', h('div.grow', h('h1', title), sub && h('p', sub)), actions.length > 0 && h('div.btn-row', actions));
@@ -242,6 +244,8 @@ export function messageDialog(to) {
 
 export function overview() {
   const kpis = h('div.grid.kpis');
+  const bannerSlot = h('div');
+  loadUpdates().catch(() => {});
   const nodesEl = h('div.grid.nodes');
   const sessionsEl = h('div.list');
   const feed = h('div.feed');
@@ -249,6 +253,7 @@ export function overview() {
     pageHead('Overview', 'Every node and Claude session in the fleet.',
       h('button.btn', { onclick: () => messageDialog() }, icon('send'), 'Message'),
       h('button.btn.primary', { onclick: () => newSessionDialog() }, icon('plus'), 'New session')),
+    bannerSlot,
     kpis,
     h('div.grid.two',
       h('div.stack', h('div.row', h('h3', 'Nodes'), h('span.spacer'), h('a.small', { href: '#/add' }, '+ Add worker')), nodesEl),
@@ -270,7 +275,8 @@ export function overview() {
 
   const update = (kind) => {
     if (kind === 'event') return loadFeed();
-    if (kind !== 'state' && kind !== 'conn') return;
+    if (kind !== 'state' && kind !== 'conn' && kind !== 'updates') return;
+    mount(bannerSlot, updatesBanner());
     const nodes = store.nodes;
     const all = store.sessions();
     const gpus = nodes.filter((n) => n.online).flatMap((n) => n.metrics?.gpus || []);
@@ -294,10 +300,9 @@ function nodeCard(n) {
     h('div.card-head',
       h('span.dot', { class: n.online ? 'ok' : '' }),
       h('div.grow', { style: { minWidth: 0 } }, h('h2.ellipsis', n.name), h('div.faint.small.ellipsis', [n.info?.tailscaleIp, n.info?.os].filter(Boolean).join(' · ') || '—')),
-      claudeBadge(n)),
+      ['progress', 'failed', 'behind', 'unknown'].includes(agentStatus(n).kind) ? agentChip(n) : claudeBadge(n)),
     h('div.card-body',
-      nodeMeters(n),
-      gpuNames.length ? h('div.faint.small', { style: { marginTop: '10px' } }, `${n.info.gpus.length}× ${gpuNames.join(', ')}`) : null,
+      resourcesCompact(n),
       h('div.sessions-mini', n.sessions.length
         ? n.sessions.map((s) => h('a.chip', { href: sessionHref(n, s) }, stateDot(s), h('span.ellipsis', s.name)))
         : h('span.faint.small', 'No sessions'))));
@@ -445,25 +450,34 @@ export function auxTerminal(nodeId, kind) {
 export function nodes() {
   const grid = h('div.grid.nodes');
   const updateAll = async (btn) => {
-    const online = store.nodes.filter((n) => n.online);
-    if (!online.length) return toast('No online nodes', 'err');
+    const targets = nodesBehind();
+    if (!targets.length) return toast('Every node is up to date');
+    const running = targets.reduce((a, n) => a + n.sessions.filter((x) => x.running).length, 0);
+    const working = targets.reduce((a, n) => a + n.sessions.filter((x) => x.state === 'working').length, 0);
     const ok = await confirmDialog({
-      title: `Update all ${online.length} online node${online.length > 1 ? 's' : ''}?`,
-      text: 'Each node pulls the latest worker image from GitHub and recreates its agent container. Every session restarts and resumes its conversation; anything Claude is doing right now is interrupted.',
-      confirm: 'Update all',
+      title: `Update ${targets.length} node${targets.length > 1 ? 's' : ''}?`,
+      text: `${targets.map((n) => n.name).join(', ')} download the latest agent image and restart. ${running} running session${running === 1 ? '' : 's'} restart and resume their conversations.${working ? ` ${working} ${working > 1 ? 'are' : 'is'} working right now and will be interrupted.` : ''} Progress shows on each node.`,
+      confirm: 'Update', danger: working > 0,
     });
     if (!ok) return;
-    const res = await Promise.allSettled(online.map((n) => rpc(n.id, 'node.update')));
-    const failed = res.map((r, i) => r.status === 'rejected' ? `${online[i].name}: ${r.reason.message}` : null).filter(Boolean);
-    failed.length ? toast(`Update failed on ${failed.join('; ')}`, 'err', 10000) : toast('Update started on every online node; they reconnect in about a minute');
+    const res = await Promise.allSettled(targets.map((n) => api(`/nodes/${n.id}/update`, { method: 'POST' })));
+    const failed = res.map((r, i) => r.status === 'rejected' ? `${targets[i].name}: ${r.reason.message}` : null).filter(Boolean);
+    if (failed.length) toast(`Could not start the update on ${failed.join('; ')}`, 'err', 10000);
   };
+  const updBtnSlot = h('span');
   const el = page(pageHead('Nodes', 'Machines running the claude-fleet agent, connected over Tailscale.',
-    h('button.btn', { onclick: (e) => updateAll(e.currentTarget) }, icon('download'), 'Update all'),
+    updBtnSlot,
     h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add worker')), grid);
+  loadUpdates().catch(() => {});
   return {
     el,
     update: (k) => {
-      if (k !== 'state') return;
+      if (k !== 'state' && k !== 'updates') return;
+      const behind = nodesBehind().length;
+      const inProgress = store.nodes.filter((n) => agentStatus(n).kind === 'progress').length;
+      mount(updBtnSlot, inProgress
+        ? h('span.badge.info', h('span.spinner.xs'), `Updating ${inProgress} node${inProgress > 1 ? 's' : ''}`)
+        : h('button.btn', { disabled: !behind, title: behind ? '' : 'Every node runs the latest build', onclick: (e) => updateAll(e.currentTarget) }, icon('download'), behind ? `Update ${behind} node${behind > 1 ? 's' : ''}` : 'All up to date'));
       if (!store.loaded) return mount(grid, h('div.card', loading()));
       mount(grid, store.nodes.length ? store.nodes.map(nodeCard) : h('div.card', empty('server', 'No workers yet', 'Install the agent on a machine with one command.', h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add a worker'))));
     },
@@ -474,6 +488,8 @@ export function nodeView(nodeId) {
   const head = h('div');
   const infoEl = h('div.card-body');
   const metricsEl = h('div.card-body');
+  const agentSlot = h('div');
+  loadUpdates().catch(() => {});
   const claudeEl = h('div.card-body');
   const sessEl = h('div.list');
   const foldersEl = h('div.list');
@@ -484,7 +500,8 @@ export function nodeView(nodeId) {
         h('div.card', h('div.card-head', h('h2.grow', 'Workspace folders'), h('button.btn.sm.ghost.icon', { title: 'Refresh', onclick: () => loadFolders() }, icon('refresh'))), foldersEl)),
       h('div.stack',
         h('div.card', h('div.card-head', h('h2.grow', 'Claude account')), claudeEl),
-        h('div.card', h('div.card-head', h('h2.grow', 'Live usage')), metricsEl),
+        h('div.card', h('div.card-head', h('h2.grow', 'Resources'), h('span.faint.small', 'live · 10 min trend')), metricsEl),
+        agentSlot,
         h('div.card', h('div.card-head', h('h2.grow', 'System')), infoEl))));
 
   const loadFolders = async () => {
@@ -510,7 +527,7 @@ export function nodeView(nodeId) {
 
   let foldersLoaded = false;
   const update = (k) => {
-    if (k !== 'state' && k !== 'conn') return;
+    if (k !== 'state' && k !== 'conn' && k !== 'updates') return;
     const n = store.node(nodeId);
     if (!store.loaded) return;
     if (!n) { mount(el, empty('server', 'Node not found', 'It may have been removed.', h('a.btn', { href: '#/nodes' }, 'All nodes'))); return; }
@@ -518,28 +535,24 @@ export function nodeView(nodeId) {
     const more = h('button.btn.icon', { title: 'More', onclick: () => popupMenu(more, [
       { label: 'Rename node…', icon: 'edit', run: () => renameNode(n) },
       { label: 'Refresh info', icon: 'refresh', run: () => rpc(n.id, 'node.refresh').then(() => toast('Refreshed')).catch((e) => toast(e.message, 'err')) },
-      { label: 'Update agent…', icon: 'download', run: async () => {
-        if (!(await confirmDialog({ title: `Update the agent on ${n.name}?`, text: 'Pulls the latest worker image from GitHub and recreates the agent container. Every session on this node restarts and resumes its conversation; anything Claude is doing right now is interrupted.', confirm: 'Update agent' }))) return;
-        rpc(n.id, 'node.update').then(() => toast('Update started; the node reconnects in about a minute')).catch((e) => toast(e.message, 'err', 8000));
-      } },
-      { label: 'Update Claude Code', icon: 'download', run: () => { toast('Updating Claude Code…'); rpc(n.id, 'claude.update').then(() => toast('Claude Code updated; restart sessions to use it')).catch((e) => toast(e.message, 'err', 8000)); } },
       '-',
       { label: 'Remove node', icon: 'trash', danger: true, run: () => removeNode(n) },
     ]) }, icon('more'));
     mount(head, h('div.page-head',
       h('div.grow', h('div.crumbs', h('a', { href: '#/nodes' }, 'Nodes'), ' / '),
-        h('div.row', h('h1', n.name), n.online ? h('span.badge.ok', h('span.dot.ok'), 'Online') : h('span.badge', 'Offline'), claudeBadge(n)),
+        h('div.row.wrap', h('h1', n.name), n.online ? h('span.badge.ok', h('span.dot.ok'), 'Online') : h('span.badge', 'Offline'), claudeBadge(n), agentChip(n)),
         h('p', [n.info?.hostname, n.info?.tailscaleIp, n.online ? null : `last seen ${ago(n.lastSeen)}`].filter(Boolean).join(' · '))),
       h('div.btn-row',
         h('a.btn', { href: `#/n/${n.id}/shell`, class: n.online ? '' : 'disabled' }, icon('terminal'), 'Shell'),
         more)));
     mount(sessEl, n.sessions.length ? n.sessions.map((s) => sessionRow(n, s, { showNode: false })) : empty('terminal', 'No sessions on this node', 'Start one in a new or existing folder.', h('button.btn.primary', { onclick: () => newSessionDialog(n.id) }, icon('plus'), 'New session')));
-    mount(metricsEl, nodeMeters(n), n.metrics && h('div.faint.small', { style: { marginTop: '10px' } }, `Load ${n.metrics.load.join(' / ')} · up ${duration(n.metrics.uptime)}`));
+    mount(metricsEl, resourcesPanel(n));
+    mount(agentSlot, agentCard(n));
     const i = n.info || {};
     const kv = (k, v) => v ? h('div.row', { style: { padding: '5px 0', borderTop: '1px solid var(--border)' } }, h('span.faint', { style: { width: '120px', flex: 'none' } }, k), h('span.ellipsis', v)) : null;
     mount(infoEl,
       kv('Hostname', i.hostname), kv('OS', i.os), kv('Kernel', i.kernel), kv('CPU', i.cpuModel && `${i.cpuModel} (${i.cpus} threads)`),
-      kv('Memory', i.memTotal && bytes(i.memTotal, 0)), kv('GPUs', (i.gpus || []).map((g) => `${g.index}: ${g.name}`).join(', ') || 'none'),
+      kv('Memory', i.memTotal && bytes(i.memTotal, 0)), kv('GPUs', (() => { const g = i.gpus || []; if (!g.length) return 'none'; const names = [...new Set(g.map((x) => x.name))]; return names.map((nm) => `${g.filter((x) => x.name === nm).length}× ${nm}`).join(', '); })()),
       kv('Workspace', i.workspace), kv('Tailscale IP', i.tailscaleIp), kv('Network', i.network), kv('Agent', i.agentVersion && `v${i.agentVersion}`), kv('Claude Code', i.claude?.version));
     const c = i.claude;
     mount(claudeEl, !c ? h('div.faint', 'Unknown') : c.loggedIn
@@ -711,7 +724,7 @@ export function settings() {
           textField('Git author email', 'git_email', s)),
         textField('Extra claude arguments', 'claude_extra_args', s, 'Appended to every launch, e.g. --effort high. Restart sessions to apply.', { mono: true }),
         textField('Fleet-wide instructions', 'fleet_claude_md', s, 'Added to the managed CLAUDE.md on every node.', { area: true })),
-      controlPlaneCard(),
+      cpSlot,
       androidCard(),
       h('div.card', h('div.card-head', h('h2', 'Admin password')), h('div.card-body',
         h('form', {
@@ -724,8 +737,12 @@ export function settings() {
         h('div.form-grid', h('div.field', h('label', 'Current password'), cur), h('div.field', h('label', 'New password'), nxt)),
         h('div.btn-row', { style: { marginTop: '16px' } }, h('button.btn', { type: 'submit' }, 'Change password'))))));
   };
+  const cpSlot = h('div');
+  const renderCp = () => mount(cpSlot, controlPlaneCard(renderCp));
+  renderCp();
+  loadUpdates().then(renderCp).catch(() => {});
   load().catch((e) => mount(body, h('p', e.message)));
-  return { el };
+  return { el, update: (k) => { if (k === 'conn' || k === 'updates') renderCp(); } };
 }
 
 export function notFound() {
@@ -827,20 +844,6 @@ function deleteFolderDialog(nodeId, f, onDone) {
       },
     ],
   });
-}
-
-function controlPlaneCard() {
-  const body = h('div.card-body', h('div.skeleton', { style: { width: '40%' } }));
-  api('/server').then((info) => {
-    const btn = h('button.btn', { disabled: !info.canUpdate }, icon('download'), 'Update control plane');
-    btn.addEventListener('click', async () => {
-      if (!(await confirmDialog({ title: 'Update the control plane?', text: 'Pulls the latest server image from GitHub and restarts the web UI. Sessions on the workers keep running; browsers and agents reconnect automatically within a minute.', confirm: 'Update' }))) return;
-      await busy(btn, () => api('/server/update', { method: 'POST' }), 'Update started; this page reconnects in about a minute').catch(() => {});
-    });
-    mount(body,
-      h('div.row.wrap', h('div.grow', h('div', h('b', `Version ${info.version}`)), h('div.faint.small', info.canUpdate ? `Installed in ${info.dir}. Sessions can also run "fleet server-update".` : 'Self-update needs the Docker socket and FLEET_SERVER_DIR in the server container.')), btn));
-  }).catch((e) => mount(body, h('p', e.message)));
-  return h('div.card', h('div.card-head', h('h2', 'Control plane')), body);
 }
 
 export const inAndroidApp = /ClaudeFleetApp/.test(navigator.userAgent);

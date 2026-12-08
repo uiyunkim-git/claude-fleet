@@ -42,6 +42,8 @@ COPY rootfs/tmux.conf /etc/fleet/tmux.conf
 COPY rootfs/entrypoint.sh /usr/local/bin/fleet-entrypoint
 RUN chmod +x /usr/local/bin/fleet /usr/local/bin/fleet-session /usr/local/bin/fleet-entrypoint
 
+ARG FLEET_BUILD_SHA=
+ENV FLEET_BUILD_SHA=${FLEET_BUILD_SHA}
 ENV HOME=/home/dev \
     FLEET_WORKSPACE=/workspace \
     NVIDIA_VISIBLE_DEVICES=all \

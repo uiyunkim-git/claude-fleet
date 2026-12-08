@@ -9,11 +9,13 @@ import { openDb } from './db.js';
 import { createAuth, hashPassword, verifyPassword, parseCookies, COOKIE, randomToken, sha256 } from './auth.js';
 import { Hub } from './hub.js';
 import { composeUpdate, dockerAvailable } from './docker.js';
+import { createUpdates, semverLess } from './updates.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
+const STARTED_AT = Date.now();
 const PORT = Number(process.env.PORT || 7800);
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.FLEET_DATA || path.join(ROOT, 'data');
@@ -292,18 +294,62 @@ api.get('/events', (req, res) => {
 
 // ----- control plane self-update -----
 const SERVER_DIR = process.env.FLEET_SERVER_DIR || '';
+const BUILD = process.env.FLEET_BUILD_SHA || null;
+const UPDATE_LOG = path.join(DATA_DIR, 'update.log');
+const readUpdateLog = () => { try { return fs.readFileSync(UPDATE_LOG, 'utf8').trim().split('\n').slice(-15).join('\n'); } catch { return null; } };
+
+// Finish a self-update that was started before this process restarted.
+{
+  const pending = db.get('server_update');
+  if (pending) {
+    const p = JSON.parse(pending);
+    const ok = !!BUILD && BUILD !== p.from;
+    db.set('server_update_result', JSON.stringify({ ok, from: p.from, to: BUILD, startedAt: p.startedAt, endedAt: Date.now(), log: ok ? null : readUpdateLog() }));
+    db.set('server_update', null);
+    db.event(ok ? 'info' : 'warn', null, ok ? `control plane updated ${(p.from || '?').slice(0, 7)} → ${BUILD.slice(0, 7)}` : 'control plane update did not change the build');
+  }
+}
+
 async function serverUpdate(by) {
   if (!SERVER_DIR || !dockerAvailable()) throw Object.assign(new Error('self-update needs FLEET_SERVER_DIR and the Docker socket mounted into the server container'), { status: 409 });
   const helperImage = settingsDefaults().agent_image;
+  db.set('server_update', JSON.stringify({ startedAt: Date.now(), from: BUILD, by }));
+  db.set('server_update_result', null);
   db.event('warn', null, `control plane update started by ${by}; the UI reconnects in a minute`);
   hub.broadcast({ t: 'event', level: 'info', text: 'Control plane is updating; reconnecting shortly', ts: Date.now() });
   // Respond first; the helper waits a few seconds before replacing this container.
-  setTimeout(() => composeUpdate({ dir: SERVER_DIR, helperImage, name: 'claude-fleet-server-updater' })
-    .catch((e) => db.event('error', null, `control plane update failed: ${e.message}`)), 200);
+  setTimeout(() => composeUpdate({ dir: SERVER_DIR, helperImage, name: 'claude-fleet-server-updater', logFile: 'data/update.log' })
+    .catch((e) => {
+      db.set('server_update', null);
+      db.set('server_update_result', JSON.stringify({ ok: false, from: BUILD, startedAt: Date.now(), endedAt: Date.now(), error: e.message }));
+      db.event('error', null, `control plane update failed: ${e.message}`);
+    }), 200);
   return 'update started';
 }
 hub.serverUpdate = serverUpdate;
-api.get('/server', (req, res) => res.json({ version: VERSION, canUpdate: !!SERVER_DIR && dockerAvailable(), dir: SERVER_DIR || null }));
+
+const updates = createUpdates(db, log);
+api.get('/updates', wrap(async (req, res) => {
+  const st = await updates.status(req.query.force === '1');
+  const nodes = {};
+  for (const n of hub.snapshot()) {
+    const agent = await updates.behind(n.info?.build);
+    const cv = n.info?.claude?.version;
+    nodes[n.id] = { agent, claude: { version: cv, latest: st.claudeLatest, outdated: !!(cv && st.claudeLatest && semverLess(cv, st.claudeLatest)) } };
+  }
+  res.json({
+    latest: st.latest, claudeLatest: st.claudeLatest, checkedAt: st.checkedAt, error: st.error,
+    server: await updates.behind(process.env.FLEET_BUILD_SHA),
+    nodes,
+  });
+}));
+api.get('/server', (req, res) => res.json({
+  version: VERSION, build: BUILD, startedAt: STARTED_AT,
+  canUpdate: !!SERVER_DIR && dockerAvailable(), dir: SERVER_DIR || null,
+  updating: db.get('server_update') ? JSON.parse(db.get('server_update')) : null,
+  lastResult: db.get('server_update_result') ? JSON.parse(db.get('server_update_result')) : null,
+}));
+api.post('/nodes/:id/update', wrap(async (req, res) => res.json({ ok: true, update: await hub.startUpdate(req.params.id) })));
 api.post('/server/update', wrap(async (req, res) => res.json({ ok: true, result: await serverUpdate('web/admin') })));
 
 // ----- GitHub (uses the sessions' token) -----

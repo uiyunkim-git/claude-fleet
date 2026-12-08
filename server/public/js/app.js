@@ -1,6 +1,7 @@
 import { h, mount, icon, api, toast } from './lib.js';
 import { store, subscribe, connect, disconnect } from './store.js';
 import * as V from './views.js';
+import { upd, loadUpdates, onConnectionChange, nodesBehind, serverBehind } from './updates.js';
 
 const app = document.getElementById('app');
 let current = null; // { el, update, dispose }
@@ -88,7 +89,10 @@ function buildShell() {
     const sc = sidebar.querySelector('#nav-sessions');
     if (sc) sc.textContent = all.length ? `${all.filter((s) => s.running).length}/${all.length}` : '';
     const nc = sidebar.querySelector('#nav-nodes');
-    if (nc) nc.textContent = store.nodes.length ? `${store.nodes.filter((n) => n.online).length}/${store.nodes.length}` : '';
+    if (nc) nc.replaceChildren(store.nodes.length ? `${store.nodes.filter((n) => n.online).length}/${store.nodes.length}` : '', nodesBehind().length ? h('span.upd-dot', { title: 'Updates available' }) : '');
+    const sl = sidebar.querySelector('[data-nav="#/settings"]');
+    sl?.querySelector('.upd-dot')?.remove();
+    if (sl && serverBehind()) sl.append(h('span.upd-dot', { title: 'Control plane update available', style: { marginLeft: 'auto' } }));
     mount(nodesNav, store.nodes.map((n) => h('a.nav-node', {
       href: `#/n/${n.id}`, class: hash.startsWith(`#/n/${n.id}`) ? 'active' : '',
     }, h('span.dot', { class: n.online ? 'ok' : '' }), h('span.ellipsis', n.name), h('span.sub', n.sessions.length ? String(n.sessions.length) : ''))),
@@ -108,6 +112,7 @@ async function route() {
     shell = buildShell();
     mount(app, shell.root);
     connect();
+    loadUpdates().catch(() => {});
   }
   current?.dispose?.();
   current = null;
@@ -122,8 +127,22 @@ async function route() {
   if (!current.el.classList.contains('term-page')) current.el.scrollTop = 0;
 }
 
+// Refresh version info when an agent finishes updating, and re-render on new data.
+const lastPhase = new Map();
+upd.onChange = () => { if (shell) { shell.updateNav(); current?.update?.('updates'); } };
 subscribe((kind, data) => {
   if (!shell) return;
+  if (kind === 'conn') onConnectionChange();
+  if (kind === 'state') {
+    for (const n of store.nodes) {
+      const p = n.update?.phase || null;
+      if (lastPhase.has(n.id) && lastPhase.get(n.id) !== p && (p === 'done' || p === 'failed')) {
+        toast(p === 'done' ? `${n.name}: agent updated to ${n.update.to?.slice(0, 7)}` : `${n.name}: agent update failed`, p === 'done' ? 'ok' : 'err', 8000);
+        loadUpdates(true).catch(() => {});
+      }
+      lastPhase.set(n.id, p);
+    }
+  }
   shell.updateNav();
   current?.update?.(kind, data);
   if (kind === 'event' && data.level === 'warn') toast(data.text, 'err');

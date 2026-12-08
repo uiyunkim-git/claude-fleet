@@ -15,6 +15,8 @@ export class Hub {
     this.uis = new Set();
     this.channels = new Map(); // global channel id -> { ui, uiCh, nodeId, paused }
     this.metrics = new Map(); // nodeId -> latest metrics
+    this.history = new Map(); // nodeId -> recent aggregate samples
+    this.updating = new Map(); // nodeId -> { phase: downloading|restarting|done|failed, startedAt, from, to, error, log }
     this._stateTimer = null;
     this.stmts = {
       node: db.raw.prepare('SELECT * FROM nodes WHERE id = ?'),
@@ -40,6 +42,8 @@ export class Hub {
       info: row.info ? JSON.parse(row.info) : null,
       sessions: row.sessions ? JSON.parse(row.sessions) : [],
       metrics: conn ? this.metrics.get(row.id) || null : null,
+      history: conn ? this.history.get(row.id) || [] : [],
+      update: this.updating.get(row.id) || null,
     };
   }
 
@@ -87,6 +91,8 @@ export class Hub {
       this._onAgentMessage(conn, msg).catch((e) => this.log('agent msg error', e));
     });
     ws.on('close', () => {
+      const u = this.updating.get(row.id);
+      if (u?.phase === 'downloading') { u.phase = 'restarting'; u.restartingAt = Date.now(); }
       if (this.agents.get(row.id) === conn) {
         this.agents.delete(row.id);
         this.metrics.delete(row.id);
@@ -129,14 +135,29 @@ export class Hub {
     switch (msg.t) {
       case 'hello': {
         this.stmts.info.run(JSON.stringify(msg.info || {}), Date.now(), conn.nodeId);
+        this._updateArrived(conn.nodeId, msg.info || {});
         this.pushState();
         break;
       }
-      case 'metrics':
-        this.metrics.set(conn.nodeId, { ...msg.m, ts: Date.now() });
+      case 'metrics': {
+        const m = { ...msg.m, ts: Date.now() };
+        this.metrics.set(conn.nodeId, m);
+        // Short aggregate history for trend lines: 120 samples × 5s = 10 minutes.
+        const hist = this.history.get(conn.nodeId) || [];
+        const g = m.gpus || [];
+        hist.push({
+          t: m.ts,
+          cpu: m.cpu ?? 0,
+          mem: m.mem?.total ? m.mem.used / m.mem.total * 100 : 0,
+          gpu: g.length ? g.reduce((a, x) => a + (x.util || 0), 0) / g.length : null,
+          vram: g.length ? g.reduce((a, x) => a + (x.memUsed || 0), 0) / Math.max(1, g.reduce((a, x) => a + (x.memTotal || 0), 0)) * 100 : null,
+        });
+        if (hist.length > 120) hist.splice(0, hist.length - 120);
+        this.history.set(conn.nodeId, hist);
         this.stmts.seen.run(Date.now(), conn.nodeId);
         this.pushState();
         break;
+      }
       case 'info': {
         const row = this.stmts.node.get(conn.nodeId);
         const info = { ...(row.info ? JSON.parse(row.info) : {}), ...msg.info };
@@ -261,7 +282,60 @@ export class Hub {
     }
   }
 
+  // ---------- agent updates ----------
+  // downloading (helper pulls the image while the agent still runs) →
+  // restarting (agent container is being recreated, socket closed) →
+  // done (agent came back on a new build) | failed.
+  async startUpdate(nodeId) {
+    const row = this.stmts.node.get(nodeId);
+    if (!row) throw Object.assign(new Error('no such node'), { status: 404 });
+    const cur = this.updating.get(nodeId);
+    if (cur && (cur.phase === 'downloading' || cur.phase === 'restarting')) return cur;
+    const info = row.info ? JSON.parse(row.info) : {};
+    const u = { phase: 'downloading', startedAt: Date.now(), from: info.build || null, to: null, error: null };
+    this.updating.set(nodeId, u);
+    this.pushState();
+    try {
+      await this.rpc(nodeId, 'node.update', {}, 60_000);
+      this.db.event('info', nodeId, `${row.name}: agent update started (from ${(u.from || 'unknown build').slice(0, 7)})`);
+    } catch (e) {
+      Object.assign(u, { phase: 'failed', error: e.message, endedAt: Date.now() });
+      this.db.event('warn', nodeId, `${row.name}: agent update failed to start: ${e.message}`);
+      this.pushState();
+      throw e;
+    }
+    return u;
+  }
+
+  _updateArrived(nodeId, info) {
+    const u = this.updating.get(nodeId);
+    if (!u || (u.phase !== 'restarting' && u.phase !== 'downloading')) return;
+    const row = this.stmts.node.get(nodeId);
+    if (u.phase === 'downloading') return; // a plain reconnect before the restart
+    if (info.build && info.build !== u.from) {
+      Object.assign(u, { phase: 'done', to: info.build, endedAt: Date.now() });
+      this.db.event('info', nodeId, `${row.name}: agent updated ${(u.from || '?').slice(0, 7)} → ${info.build.slice(0, 7)}`);
+      this.broadcast({ t: 'event', nodeId, level: 'info', text: `${row.name} updated to ${info.build.slice(0, 7)}`, ts: Date.now() });
+    } else {
+      Object.assign(u, { phase: 'failed', to: info.build || null, endedAt: Date.now(), error: 'The agent came back on the same build. Either no newer image was published yet, or the pull failed.', log: info.updateLog || null });
+      this.db.event('warn', nodeId, `${row.name}: agent update did not change the build`);
+    }
+  }
+
+  _updateWatchdog() {
+    const now = Date.now();
+    for (const [id, u] of this.updating) {
+      if ((u.phase === 'downloading' || u.phase === 'restarting') && now - u.startedAt > 20 * 60_000) {
+        Object.assign(u, { phase: 'failed', error: 'Timed out after 20 minutes. Check "fleet-worker logs" on the machine.', endedAt: now });
+        this.db.event('warn', id, 'agent update timed out');
+        this.pushState();
+      }
+      if ((u.phase === 'done' || u.phase === 'failed') && now - (u.endedAt || now) > 30 * 60_000) { this.updating.delete(id); this.pushState(); }
+    }
+  }
+
   heartbeat() {
+    this._updateWatchdog();
     for (const conn of this.agents.values()) {
       if (!conn.alive) { conn.ws.terminate(); continue; }
       conn.alive = false;

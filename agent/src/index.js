@@ -94,6 +94,8 @@ async function hostInfo() {
     memTotal: os.totalmem(),
     gpus: gpus.map((g) => ({ index: g.index, name: g.name, memTotal: g.memTotal, uuid: g.uuid })),
     agentVersion: VERSION,
+    build: process.env.FLEET_BUILD_SHA || null,
+    updateLog: (() => { try { return fs.readFileSync(path.join(process.env.FLEET_INSTALL_DIR || '/nonexistent', 'update.log'), 'utf8').trim().split('\n').slice(-12).join('\n'); } catch { return null; } })(),
     workspace: process.env.FLEET_HOST_WORKSPACE || WORKSPACE,
     tailscaleIp: tailscaleIp(),
     network: process.env.FLEET_NETWORK_MODE || null,
