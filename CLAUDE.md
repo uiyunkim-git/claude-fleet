@@ -45,6 +45,10 @@ RPC allowlist.
   subcommands and the docs before adding a feature that touches sessions.
 - Session state is Claude Code's own (`claude agents --json`: `busy`/`waiting`/`idle`), matched by
   the session's `--name`.
+- Sessions are named `<name> (<node>)` for both `--name` and `--remote-control`: that is what
+  ListAgents shows and SendMessage matches (local and across nodes). Avoid `@` in it (ListAgents
+  rewrites it to "(at)"). A resumed conversation keeps its old Remote Control title, so the agent
+  types `/rename` once when the title changes (`ensureTitle`, remembered in `titles.json`).
 - Claude Code start-up dialogs block unattended sessions. The agent pre-seeds `~/.claude.json`
   flags and `guardStartup` presses Esc on known dialogs for 60s. When a new Claude Code release
   adds a dialog, extend that list rather than prompting the user.

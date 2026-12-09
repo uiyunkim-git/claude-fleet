@@ -18,6 +18,9 @@ export class Sessions {
     this.getConfig = getConfig;
     this.onChange = onChange;
     this.registry = readJson(this.file, []);
+    // The Remote Control title each session was last given ("<name> (<node>)"), per session.
+    this.titlesFile = path.join(stateDir, 'titles.json');
+    this.titles = readJson(this.titlesFile, {});
     this.live = new Map(); // name -> tmux info
     this.rcUrls = new Map();
     this.states = new Map(); // name -> 'working' | 'waiting' | 'idle', as Claude Code reports it
@@ -27,6 +30,10 @@ export class Sessions {
 
   save() { writeJsonAtomic(this.file, this.registry, 0o644); }
   get(name) { return this.registry.find((s) => s.name === name); }
+  // What other sessions see in ListAgents and address with SendMessage: the name plus its node,
+  // so the origin is visible everywhere. fleet-session passes the same string to --remote-control
+  // and --name.
+  title(name) { const node = this.getConfig().nodeName; return node ? `${name} (${node})` : name; }
 
   tmux(args, opts) { return run('tmux', [...TMUX, ...args], opts); }
 
@@ -186,8 +193,37 @@ export class Sessions {
     log(`started session ${name} in ${dir}`);
     await this.refresh();
     this.report(true);
-    this.guardStartup(name);
+    this.guardStartup(name).then(() => this.ensureTitle(name)).catch(() => {});
     return true;
+  }
+
+  // A session resumed with --continue keeps the Remote Control title it had before, whatever
+  // --remote-control says; only /rename changes it (and that persists). So when the title we
+  // want differs from the one we last set, type /rename once Claude is ready.
+  async ensureTitle(name) {
+    const want = this.title(name);
+    if (this.titles[name] === want) return;
+    const t = `=${name}:`;
+    for (let i = 0; i < 24; i++) {
+      const r = await this.tmux(['capture-pane', '-p', '-J', '-t', t], { allowFail: true });
+      if (r.code !== 0) return;
+      if (/bypass permissions on/i.test(r.stdout) && !/Enter to confirm/.test(r.stdout)) {
+        await this.tmux(['send-keys', '-t', t, '-l', `/rename ${want}`], { allowFail: true });
+        await new Promise((res) => setTimeout(res, 500));
+        await this.tmux(['send-keys', '-t', t, 'Enter'], { allowFail: true });
+        await new Promise((res) => setTimeout(res, 600));
+        await this.tmux(['send-keys', '-t', t, 'Enter'], { allowFail: true });
+        await new Promise((res) => setTimeout(res, 2500));
+        const after = await this.tmux(['capture-pane', '-p', '-J', '-t', t, '-S', '-40'], { allowFail: true });
+        if (after.stdout.includes(`Session renamed to: ${want}`)) {
+          this.titles[name] = want;
+          writeJsonAtomic(this.titlesFile, this.titles, 0o644);
+          log(`renamed session ${name} to "${want}"`);
+        } else log(`could not confirm /rename in ${name}`);
+        return;
+      }
+      await new Promise((res) => setTimeout(res, 5000));
+    }
   }
 
   // Claude Code adds one-off startup dialogs ("try the new renderer?", "make auto
@@ -237,15 +273,18 @@ export class Sessions {
   }
 
   // Claude Code tracks each session's status itself (busy, waiting for input,
-  // idle); `claude agents --json` lists the live ones by their --name.
+  // idle); `claude agents --json` lists the live ones by their --name ("<name> (<node>)",
+  // or the bare name for a session started by an older agent).
   async scanStates() {
     const r = await run('claude', ['agents', '--json'], { allowFail: true, cwd: this.home, env: this.sessionEnv(), timeout: 15_000 });
     let list;
     try { list = JSON.parse(r.stdout); } catch { return; }
     const next = new Map();
+    const byTitle = new Map([...this.live.keys()].map((n) => [this.title(n), n]));
     for (const a of Array.isArray(list) ? list : []) {
-      if (!a?.name || !this.live.has(a.name)) continue;
-      next.set(a.name, a.status === 'busy' ? 'working' : a.status === 'waiting' ? 'waiting' : 'idle');
+      const name = byTitle.get(a?.name) || (this.live.has(a?.name) ? a.name : null);
+      if (!name) continue;
+      next.set(name, a.status === 'busy' ? 'working' : a.status === 'waiting' ? 'waiting' : 'idle');
     }
     this.states = next;
   }

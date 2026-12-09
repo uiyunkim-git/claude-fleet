@@ -161,7 +161,7 @@ The host's Docker daemon is available (\`docker\`, \`docker compose\`, \`docker 
 - \`fleet server-update\` updates the central control plane (web UI) from its GitHub image.
 
 ## Other sessions
-Every session in the fleet, on this node and on the others, runs Claude Code with Remote Control, so Claude Code's own cross-session messaging reaches all of them: \`ListAgents\` shows who is there and whether they are busy, \`SendMessage\` talks to them. A session's name is its project folder's name.
+Every session in the fleet, on this node and on the others, runs Claude Code with Remote Control, so Claude Code's own cross-session messaging reaches all of them: \`ListAgents\` shows who is there and whether they are busy, \`SendMessage\` talks to them. A session is listed and addressed as \`<project folder> (<node>)\`, e.g. \`head (unraid)\`; copy the name from \`ListAgents\`.
 ${config.claudeMd ? `\n## Fleet-wide instructions\n${config.claudeMd}\n` : ''}`;
   try {
     fs.mkdirSync('/etc/claude-code', { recursive: true });
