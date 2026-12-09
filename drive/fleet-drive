@@ -23,7 +23,9 @@ id fleet >/dev/null 2>&1 || useradd -o -u "$PUID" -g "$PGID" -M -d /nonexistent 
 status starting "waiting for configuration from the agent"
 until [ -s "$D/conf.json" ]; do sleep 2; done
 
-tailscaled --state="$D/tailscale/tailscaled.state" --socket=/run/tailscale/tailscaled.sock --tun=tailscale0 >>/var/log/tailscaled.log 2>&1 &
+# A fixed WireGuard port, published on the host, lets peers reach this node directly
+# (instead of through a DERP relay) wherever the host is reachable from outside.
+tailscaled --state="$D/tailscale/tailscaled.state" --socket=/run/tailscale/tailscaled.sock --tun=tailscale0 --port="${TS_PORT:-41642}" >>/var/log/tailscaled.log 2>&1 &
 TSD=$!
 for _ in $(seq 1 30); do tailscale status --json >/dev/null 2>&1 && break; sleep 1; done
 ts_up() {

@@ -71,6 +71,7 @@ export class Drive {
       puid: process.env.PUID || '1000',
       pgid: process.env.PGID || '1000',
       host,
+      port: 41642,
     };
     const hash = crypto.createHash('sha256').update(JSON.stringify(spec)).digest('hex').slice(0, 16);
     const cur = await run('docker', ['inspect', '-f', '{{index .Config.Labels "fleet.drive.spec"}} {{.State.Running}}', NAME], { allowFail: true });
@@ -82,7 +83,8 @@ export class Drive {
         '--restart', 'unless-stopped',
         '--cap-add', 'NET_ADMIN', '--cap-add', 'NET_RAW', '--device', '/dev/net/tun',
         '-v', `${spec.workspace}:/workspace`, '-v', `${spec.state}:/drive`,
-        '-e', `PUID=${spec.puid}`, '-e', `PGID=${spec.pgid}`, '-e', `TS_HOSTNAME=${host}`,
+        '-e', `PUID=${spec.puid}`, '-e', `PGID=${spec.pgid}`, '-e', `TS_HOSTNAME=${host}`, '-e', `TS_PORT=${spec.port}`,
+        '-p', `${spec.port}:${spec.port}/udp`,
         '--label', `fleet.drive.spec=${hash}`,
         '--log-opt', 'max-size=10m', '--log-opt', 'max-file=3',
         image], { timeout: 120_000 });

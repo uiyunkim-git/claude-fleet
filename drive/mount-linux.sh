@@ -46,7 +46,7 @@ MARK="# claude-fleet drive"
 
 # Unmount whatever an earlier run set up, then drop its fstab lines.
 for m in $(awk -v d="$DIR" '$2 == d || index($2, d "/") == 1 {print $2}' /proc/mounts | sort -r); do umount -l "$m" 2>/dev/null || true; done
-systemctl stop "$(systemd-escape -p --suffix=automount "$DIR")" 2>/dev/null || true
+command -v systemd-escape >/dev/null && systemctl stop "$(systemd-escape -p --suffix=automount "$DIR")" 2>/dev/null || true
 sed -i "/$MARK\$/d" /etc/fstab
 mkdir -p "$DIR"
 
