@@ -113,7 +113,7 @@ export function agentCard(n) {
         h('div', h('button.btn.primary', { disabled: !n.online, onclick: (e) => startUpdate(e.currentTarget) }, icon('download'), 'Update agent')));
       break;
     case 'current':
-      status = h('div.notice.ok', icon('check', 14), ' Up to date.');
+      status = h('div.notice.ok', icon('check', 14), s.a.count ? ' Up to date. Newer commits don\'t change the agent.' : ' Up to date.');
       break;
     case 'unknown':
       status = h('div.stack', { style: { gap: '8px' } }, h('div.notice.info', h('b', 'Update recommended. '), 'This agent predates version tracking, so it can\'t be compared with the latest build. Updating installs the latest build and turns on version checks.'), h('div', h('button.btn.primary', { disabled: !n.online, onclick: (e) => startUpdate(e.currentTarget) }, icon('download'), 'Update agent')));
@@ -160,7 +160,7 @@ export function controlPlaneCard(onRerender) {
         h('div.notice.info', h('b', `${st.count ?? 'Newer'} change${st.count === 1 ? '' : 's'} available.`)),
         commitList(st.commits), h('div', btn));
     } else if (st?.state === 'current') {
-      status = h('div.notice.ok', icon('check', 14), ' Up to date.');
+      status = h('div.notice.ok', icon('check', 14), st.count ? ' Up to date. Newer commits don\'t change the control plane.' : ' Up to date.');
     } else {
       status = h('div.row.wrap', h('span.faint.small', info.canUpdate ? 'Version unknown (local build).' : 'Self-update needs the Docker socket and FLEET_SERVER_DIR.'), info.canUpdate && btn);
     }

@@ -292,6 +292,12 @@ api.post('/password', wrap((req, res) => {
   res.json({ ok: true });
 }));
 
+// Files that end up in each image (the agent also pulls the drive image when it starts).
+const IMAGE_PATHS = {
+  server: ['server/', 'install.sh', 'drive/mount-linux.sh'],
+  agent: ['agent/', 'drive/'],
+};
+
 // ----- fleet drive -----
 // The drive a client mounts is any node's "fleet" share (DFS root); drive_root picks which.
 function driveInfo() {
@@ -395,13 +401,13 @@ api.get('/updates', wrap(async (req, res) => {
   const st = await updates.status(req.query.force === '1');
   const nodes = {};
   for (const n of hub.snapshot()) {
-    const agent = await updates.behind(n.info?.build);
+    const agent = await updates.behind(n.info?.build, IMAGE_PATHS.agent);
     const cv = n.info?.claude?.version;
     nodes[n.id] = { agent, claude: { version: cv, latest: st.claudeLatest, outdated: !!(cv && st.claudeLatest && semverLess(cv, st.claudeLatest)) } };
   }
   res.json({
     latest: st.latest, claudeLatest: st.claudeLatest, checkedAt: st.checkedAt, error: st.error,
-    server: await updates.behind(process.env.FLEET_BUILD_SHA),
+    server: await updates.behind(process.env.FLEET_BUILD_SHA, IMAGE_PATHS.server),
     nodes,
   });
 }));

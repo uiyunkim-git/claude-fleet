@@ -50,18 +50,23 @@ export function createUpdates(db, log) {
     return inflight;
   }
 
-  // How far `sha` is behind the latest published build, with the new commits.
-  async function behind(sha) {
+  // How far `sha` is behind the latest published build, with the new commits. CI rebuilds every
+  // image on every push, so a build only counts as behind when the newer commits change files
+  // that go into this image (`paths`: path prefixes); otherwise it is current in all but name.
+  async function behind(sha, paths = null) {
     const latest = cache?.latest;
     if (!sha) return { state: 'unknown' };
     if (!latest) return { state: 'unknown', build: sha.slice(0, 7) };
     if (sha === latest.sha) return { state: 'current', build: sha.slice(0, 7) };
-    const key = `${sha}...${latest.sha}`;
+    const key = `${sha}...${latest.sha}:${paths ? paths.join(',') : '*'}`;
     if (!compares.has(key)) {
       try {
         const c = await gh(`/repos/${repo()}/compare/${sha}...${latest.sha}`);
+        const files = (c.files || []).map((f) => f.filename);
+        // The compare API lists at most 300 files; with more, assume this image changed.
+        const touches = !paths || files.length >= 300 || files.some((f) => paths.some((p) => f === p || f.startsWith(p)));
         compares.set(key, {
-          state: c.status === 'behind' || c.status === 'identical' ? 'current' : 'behind',
+          state: c.status === 'behind' || c.status === 'identical' || !touches ? 'current' : 'behind',
           build: sha.slice(0, 7),
           count: c.ahead_by,
           commits: (c.commits || []).slice(-20).reverse().map((x) => ({
