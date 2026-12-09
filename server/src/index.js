@@ -298,14 +298,16 @@ function driveInfo() {
   const nodes = hub.driveNodes();
   const ready = nodes.filter((n) => n.drive?.ip);
   const want = db.get('drive_root');
-  const root = ready.find((n) => n.name === want) || ready.find((n) => n.drive.state === 'online') || ready[0] || null;
+  // Default: the first node that joined the fleet (usually the main machine), if its drive is up.
+  const byAge = [...ready].sort((a, b) => a.created - b.created);
+  const root = ready.find((n) => n.name === want) || byAge.find((n) => n.drive.state === 'online') || byAge[0] || null;
   const password = db.get('drive_password', '');
   let commands = null;
   if (root) {
     const hosts = [...new Set([root.drive.ip, ...ready.map((n) => n.drive.ip)])];
     const base = (db.get('canonical_url') || settingsDefaults().public_url || '').replace(/\/$/, '');
     commands = {
-      windows: `$p='${password}'; foreach ($h in ${hosts.map((h) => `'${h}'`).join(',')}) { cmdkey /add:$h /user:fleet /pass:$p | Out-Null }; net use W: \\${root.drive.ip}\fleet /persistent:yes`,
+      windows: `$p='${password}'; foreach ($h in ${hosts.map((h) => `'${h}'`).join(',')}) { cmdkey /add:$h /user:fleet /pass:$p | Out-Null }; net use W: \\\\${root.drive.ip}\\fleet /persistent:yes`,
       linux: `curl -fsSL ${base}/drive.sh | sudo bash -s -- --root ${root.drive.ip} --password '${password}' --nodes ${ready.map((n) => `${n.name}=${n.drive.ip}`).join(',')}`,
     };
   }

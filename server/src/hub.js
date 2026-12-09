@@ -136,7 +136,7 @@ export class Hub {
     return this.stmts.nodes.all().map((r) => {
       let d = null;
       try { d = JSON.parse(r.info || '{}').drive || null; } catch {}
-      return { id: r.id, name: r.name, online: this.agents.has(r.id), drive: d };
+      return { id: r.id, name: r.name, created: r.created, online: this.agents.has(r.id), drive: d };
     });
   }
 
