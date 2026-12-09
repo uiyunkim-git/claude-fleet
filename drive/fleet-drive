@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# claude-fleet drive container entrypoint.
+#   /workspace     the node's workspace (host bind mount), shared as \\<host>\workspace
+#   /srv/fleet     DFS root, shared as \\<host>\fleet: one link per node -> \\<node host>\workspace
+#   /drive         persistent: conf.json (from the agent), tailscale state
+# Env: PUID, PGID (owner of the workspace files), TS_HOSTNAME.
+set -u
+D=/drive RUN=/run/fleet-drive
+mkdir -p "$D/tailscale" "$RUN" /srv/fleet /run/tailscale /var/log/samba
+log() { echo "[fleet-drive] $*"; }
+status() { # state message
+  local ip="${IP:-}" host="${HOST:-}"
+  jq -n --arg state "$1" --arg msg "${2:-}" --arg ip "$ip" --arg host "$host" --arg build "${FLEET_BUILD_SHA:-}" \
+    --argjson links "$(find /srv/fleet -maxdepth 1 -type l | wc -l)" \
+    '{state:$state, message:$msg, ip:$ip, host:$host, links:$links, build:$build, at:(now|floor)}' > "$RUN/status.tmp" && mv "$RUN/status.tmp" "$RUN/status.json"
+}
+
+# The SMB user owns files exactly like the sessions do (same uid/gid as the workspace).
+PUID=${PUID:-1000} PGID=${PGID:-1000}
+getent group fleet >/dev/null || groupadd -o -g "$PGID" fleet
+id fleet >/dev/null 2>&1 || useradd -o -u "$PUID" -g "$PGID" -M -d /nonexistent -s /usr/sbin/nologin fleet
+
+status starting "waiting for configuration from the agent"
+until [ -s "$D/conf.json" ]; do sleep 2; done
+
+tailscaled --state="$D/tailscale/tailscaled.state" --socket=/run/tailscale/tailscaled.sock --tun=tailscale0 >>/var/log/tailscaled.log 2>&1 &
+TSD=$!
+for _ in $(seq 1 30); do tailscale status --json >/dev/null 2>&1 && break; sleep 1; done
+ts_up() {
+  local key; key=$(jq -r '.authkey // empty' "$D/conf.json")
+  tailscale up --hostname="${TS_HOSTNAME:-fleet-drive}" --accept-dns=false --netfilter-mode=off ${key:+--authkey="$key"} --timeout=60s 2>&1 | tail -3
+}
+ts_up
+for _ in $(seq 1 60); do IP=$(tailscale ip -4 2>/dev/null | head -1); [ -n "$IP" ] && break; sleep 2; done
+if [ -z "${IP:-}" ]; then status error "could not join the tailnet (check the Tailscale auth key in Settings)"; sleep 30; exit 1; fi
+HOST=$(tailscale status --json | jq -r '.Self.DNSName' | sed 's/\.$//')
+log "on the tailnet as $HOST ($IP)"
+
+cat > /etc/samba/smb.conf <<CONF
+[global]
+  server role = standalone server
+  workgroup = WORKGROUP
+  server string = claude-fleet drive
+  disable netbios = yes
+  smb ports = 445
+  # Samba ignores Tailscale's /32 interface for binding, so listen everywhere (445 is not
+  # published on the host) and accept tailnet addresses only.
+  hosts allow = 100.64.0.0/10 fd7a:115c:a1e0::/48
+  hosts deny = 0.0.0.0/0 ::/0
+  server min protocol = SMB3
+  security = user
+  passdb backend = tdbsam
+  map to guest = never
+  restrict anonymous = 2
+  host msdfs = yes
+  # WireGuard already encrypts, so SMB encryption is never required. Signing is left
+  # negotiable: Windows 11 24H2 insists on it (fast AES-GMAC on SMB 3.1.1), Linux skips it.
+  use sendfile = yes
+  aio read size = 1
+  aio write size = 1
+  # Sessions edit these files too: break client caches when a file changes on the node.
+  kernel oplocks = yes
+  # Keep Linux permissions: don't turn DOS attributes into execute bits.
+  map archive = no
+  map hidden = no
+  map system = no
+  store dos attributes = no
+  ea support = no
+  create mask = 0664
+  directory mask = 0775
+  wide links = no
+  unix extensions = no
+  load printers = no
+  printing = bsd
+  printcap name = /dev/null
+  disable spoolss = yes
+  log level = 1
+  logging = file
+  log file = /var/log/samba/smbd.log
+  max log size = 1000
+
+[workspace]
+  path = /workspace
+  valid users = fleet
+  read only = no
+  browseable = yes
+
+[fleet]
+  path = /srv/fleet
+  msdfs root = yes
+  valid users = fleet
+  read only = yes
+  browseable = yes
+CONF
+
+apply() {
+  local pw; pw=$(jq -r '.password' "$D/conf.json")
+  printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -s -a fleet >/dev/null
+  # One DFS link per node; drop links for nodes that are gone.
+  local want; want=$(jq -r '.links[] | select(.name and .host) | "\(.name)\t\(.host)"' "$D/conf.json")
+  for l in /srv/fleet/*; do
+    [ -L "$l" ] || continue
+    printf '%s\n' "$want" | cut -f1 | grep -qxF "$(basename "$l")" || rm -f "$l"
+  done
+  while IFS=$'\t' read -r name host; do
+    [ -n "$name" ] || continue
+    case "$name" in */*|.*) continue ;; esac
+    ln -sfn "msdfs:${host}\\workspace" "/srv/fleet/$name"
+  done <<< "$want"
+  log "applied configuration ($(printf '%s\n' "$want" | grep -c .) links)"
+}
+apply
+LAST=$(stat -c %Y "$D/conf.json")
+
+smbd --foreground --no-process-group </dev/null &
+SMBD=$!
+status online ""
+
+trap 'kill $SMBD $TSD 2>/dev/null; exit 0' TERM INT
+while sleep 5; do
+  kill -0 $TSD 2>/dev/null || { status error "tailscaled exited"; exit 1; }
+  kill -0 $SMBD 2>/dev/null || { status error "smbd exited"; exit 1; }
+  now=$(stat -c %Y "$D/conf.json")
+  if [ "$now" != "$LAST" ]; then LAST=$now; apply; ts_up >/dev/null; fi
+  ip=$(tailscale ip -4 2>/dev/null | head -1)
+  [ -n "$ip" ] && IP=$ip
+  status online ""
+done

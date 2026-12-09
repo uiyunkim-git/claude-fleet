@@ -124,8 +124,30 @@ export class Hub {
         gitEmail: this.db.get('git_email', ''),
         claudeArgs: this.db.get('claude_extra_args', ''),
         claudeMd: this.db.get('fleet_claude_md', ''),
+        drive: this.driveConfig(),
       },
     }));
+  }
+
+  // Every node's drive gets the same configuration: the drive password, the Tailscale key it
+  // joins with, and one DFS link per node (by Tailscale IP, so clients need no MagicDNS).
+  // A node keeps its link while it is offline; its folder just can't be opened until it's back.
+  driveNodes() {
+    return this.stmts.nodes.all().map((r) => {
+      let d = null;
+      try { d = JSON.parse(r.info || '{}').drive || null; } catch {}
+      return { id: r.id, name: r.name, online: this.agents.has(r.id), drive: d };
+    });
+  }
+
+  driveConfig() {
+    const password = this.db.get('drive_password', '');
+    if (!password) return null;
+    return {
+      password,
+      authkey: this.db.get('ts_authkey', ''),
+      links: this.driveNodes().filter((n) => n.drive?.ip).map((n) => ({ name: n.name, host: n.drive.ip })),
+    };
   }
 
   broadcastConfig() { for (const id of this.agents.keys()) this.sendConfig(id); }
@@ -133,7 +155,11 @@ export class Hub {
   async _onAgentMessage(conn, msg) {
     switch (msg.t) {
       case 'hello': {
-        this.stmts.info.run(JSON.stringify(msg.info || {}), Date.now(), conn.nodeId);
+        // A freshly started agent may not know its drive's state yet: keep the last one.
+        const prev = this.stmts.node.get(conn.nodeId);
+        const info = { ...(msg.info || {}) };
+        if (!info.drive) { try { info.drive = JSON.parse(prev?.info || '{}').drive || null; } catch {} }
+        this.stmts.info.run(JSON.stringify(info), Date.now(), conn.nodeId);
         this._updateArrived(conn.nodeId, msg.info || {});
         this.pushState();
         break;
@@ -159,8 +185,14 @@ export class Hub {
       }
       case 'info': {
         const row = this.stmts.node.get(conn.nodeId);
-        const info = { ...(row.info ? JSON.parse(row.info) : {}), ...msg.info };
+        const old = row.info ? JSON.parse(row.info) : {};
+        const info = { ...old, ...msg.info };
         this.stmts.info.run(JSON.stringify(info), Date.now(), conn.nodeId);
+        // A drive that came up or moved changes everyone's links.
+        if (msg.info?.drive && msg.info.drive.ip !== old.drive?.ip) {
+          if (msg.info.drive.ip) this.db.event('info', conn.nodeId, `${row.name}: drive online at ${msg.info.drive.ip}`);
+          this.broadcastConfig();
+        }
         this.pushState();
         break;
       }

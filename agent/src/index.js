@@ -5,6 +5,7 @@ import http from 'node:http';
 import WebSocket from 'ws';
 import pty from 'node-pty';
 import { Sessions, TMUX } from './sessions.js';
+import { Drive } from './drive.js';
 import { collect, gpuStats, tailscaleIp } from './metrics.js';
 import { log, run, readJson, writeJsonAtomic, sleep } from './util.js';
 
@@ -34,6 +35,11 @@ const sessions = new Sessions({
   stateDir: STATE_DIR,
   getConfig: () => config,
   onChange: (list) => send({ t: 'sessions', list }),
+});
+
+const drive = new Drive({
+  getConfig: () => config,
+  onStatus: (status) => send({ t: 'info', info: { drive: status } }),
 });
 
 // ---------- enrollment ----------
@@ -100,6 +106,7 @@ async function hostInfo() {
     tailscaleIp: tailscaleIp(),
     network: process.env.FLEET_NETWORK_MODE || null,
     claude: await claudeInfo(),
+    drive: drive.status,
   };
 }
 
@@ -123,6 +130,7 @@ async function applyConfig(c) {
     await run('git', ['config', '--global', '--add', 'credential.https://github.com.helper', '!/usr/bin/gh auth git-credential'], { allowFail: true });
   }
   writeManagedClaudeMd();
+  drive.reconcile();
 }
 
 // Every session runs with permissions bypassed, including sessions spawned from claude.ai.
@@ -148,6 +156,7 @@ You are running inside a claude-fleet worker container on node **${config.nodeNa
 The host's Docker daemon is available (\`docker\`, \`docker compose\`, \`docker buildx\`). Containers you start run on the host, next to this one.
 - Bind mounts are resolved on the host. Your workspace is also mounted at its host path, **${process.env.FLEET_HOST_WORKSPACE || '/workspace'}**, so use that path for \`-v\`: e.g. \`docker run -v "${process.env.FLEET_HOST_WORKSPACE || '/workspace'}/<project>:/app" ...\` (\`/workspace\` does not exist on the host).
 - Don't stop or remove \`claude-fleet-agent\`${process.env.FLEET_NETWORK_MODE === 'sidecar' ? ' or `claude-fleet-tailscale`' : ''}: every session on this node runs inside it. Run \`fleet update\` to update it safely.
+- \`claude-fleet-drive\` shares this node's workspace as the fleet drive (SMB on the tailnet, mounted by the user's own computers). Leave it running; the agent manages it.
 - Other containers on this host may belong to other people or services. Leave them alone unless asked.
 
 ## GitHub
@@ -487,6 +496,7 @@ async function main() {
     try { await sessions.refresh(); await sessions.scanStates(); sessions.report(); } catch {}
   }, 3000);
   setInterval(() => { sessions.reconcile().catch(() => {}); }, 15_000);
+  setInterval(() => { drive.reconcile(); }, 30_000);
   setInterval(() => { sessions.scanRemoteUrls().then(() => sessions.report()).catch(() => {}); }, 10_000);
   setInterval(() => { if (connected) refreshInfo().catch(() => {}); }, 10 * 60_000);
 }

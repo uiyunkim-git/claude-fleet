@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Called by the agent (docker exec -i): stores the drive configuration from stdin.
+# {"password": "...", "authkey": "tskey-...", "links": [{"name": "neuron", "host": "fleet-drive-neuron.tailnet.ts.net"}]}
+set -euo pipefail
+tmp=$(mktemp /drive/.conf.XXXXXX)
+cat > "$tmp"
+jq -e '.password and (.links | type == "array")' "$tmp" >/dev/null || { rm -f "$tmp"; echo "invalid drive config" >&2; exit 1; }
+chmod 600 "$tmp"
+if cmp -s "$tmp" /drive/conf.json 2>/dev/null; then rm -f "$tmp"; else mv "$tmp" /drive/conf.json; fi
+cat /run/fleet-drive/status.json 2>/dev/null || echo '{}'

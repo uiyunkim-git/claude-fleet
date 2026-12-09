@@ -694,6 +694,7 @@ export function settings() {
           textField('Git author email', 'git_email', s)),
         textField('Extra claude arguments', 'claude_extra_args', s, 'Appended to every launch, e.g. --effort high. Restart sessions to apply.', { mono: true }),
         textField('Fleet-wide instructions', 'fleet_claude_md', s, 'Added to the managed CLAUDE.md on every node.', { area: true })),
+      driveCard(),
       cpSlot,
       androidCard(),
       h('div.card', h('div.card-head', h('h2', 'Admin password')), h('div.card-body',
@@ -814,6 +815,49 @@ function deleteFolderDialog(nodeId, f, onDone) {
       },
     ],
   });
+}
+
+// Settings → Drive: every node's workspace as one network drive on the user's own computers.
+function driveCard() {
+  const body = loading();
+  const box = (cmd) => { const b = h('button.btn.sm.copy', { onclick: () => copyText(cmd, b) }, icon('copy'), 'Copy'); return h('div.codebox', cmd, b); };
+  const STATE = { online: ['ok', 'Online'], starting: ['warn', 'Starting'], error: ['err', 'Error'], unavailable: ['', 'Unavailable'], off: ['', 'Not started'] };
+  const render = (d) => {
+    const ready = d.nodes.filter((n) => n.ip);
+    const rootSel = h('select.input', { style: { maxWidth: '220px' }, onchange: async () => {
+      try { render(await api('/drive', { method: 'PUT', body: { root: rootSel.value } })); toast('Saved'); } catch (e) { toast(e.message, 'err'); }
+    } }, ready.map((n) => h('option', { value: n.name, selected: n.name === d.root }, n.name)));
+    mount(body,
+      h('div.list', d.nodes.map((n) => {
+        const [cls, label] = STATE[n.state] || ['', n.state];
+        return h('div.row', { style: { padding: '7px 0', borderBottom: '1px solid var(--border)' } },
+          h('span.dot', { class: n.online ? cls : '' }),
+          h('div.grow', { style: { minWidth: 0 } },
+            h('div', n.name),
+            h('div.faint.small', { style: { overflowWrap: 'anywhere' } }, !n.online ? 'Node offline' : n.message || (n.ip ? `${n.host || ''} · ${n.ip}` : label))),
+          h('span.faint.small', label));
+      })),
+      !d.commands
+        ? h('p.muted', { style: { marginTop: '14px' } }, 'No node\'s drive is online yet. A node starts its drive after its agent is updated.')
+        : h('div', { style: { marginTop: '16px' } },
+          h('div.row.wrap', { style: { marginBottom: '14px' } }, h('span.small.grow', 'Drive served from'), rootSel),
+          h('h3.small', { style: { margin: '0 0 6px' } }, 'Windows'),
+          box(d.commands.windows),
+          h('p.faint.small', 'Run once in PowerShell. W: comes back by itself at every sign-in. Run it again after a new node joins, so Windows has its sign-in too.'),
+          h('h3.small', { style: { margin: '16px 0 6px' } }, 'Linux'),
+          box(d.commands.linux),
+          h('p.faint.small', 'Mounts the drive at /mnt/fleet and again at every boot.'),
+          h('p.faint.small', { style: { marginTop: '12px' } }, 'The computer must be on your tailnet. Files open and save directly on the node they live on; sessions see your changes immediately and you see theirs.')),
+      h('div.btn-row', { style: { marginTop: '14px' } },
+        h('button.btn.sm.ghost', { onclick: async (e) => {
+          if (!await confirmDialog({ title: 'Change the drive password?', text: 'Computers that mounted the drive lose access until you run the new command on them.', confirm: 'Change password', danger: true })) return;
+          await busy(e.target.closest('button'), async () => render(await api('/drive/password', { method: 'POST' })), 'Password changed').catch(() => {});
+        } }, 'Change password'),
+        h('button.btn.sm.ghost', { onclick: () => load() }, icon('refresh'), 'Refresh')));
+  };
+  const load = () => api('/drive').then(render).catch((e) => mount(body, h('p', e.message)));
+  load();
+  return h('div.card', h('div.card-head', h('div', h('h2', 'Drive'), h('div.faint.small', 'Every node\'s workspace as one network drive on your own computers, over Tailscale.'))), body);
 }
 
 export const inAndroidApp = /ClaudeFleetApp/.test(navigator.userAgent);

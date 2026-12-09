@@ -15,6 +15,7 @@ COPY server/package.json ./
 COPY server/src ./src
 COPY server/public ./public
 COPY install.sh ./install.sh
+COPY drive/mount-linux.sh ./drive-mount-linux.sh
 LABEL org.opencontainers.image.source="https://github.com/uiyunkim-git/claude-fleet" \
       org.opencontainers.image.description="claude-fleet control plane" \
       org.opencontainers.image.licenses="MIT"

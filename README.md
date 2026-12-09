@@ -5,6 +5,7 @@ A self-hosted control plane for running many [Claude Code](https://claude.com/cl
 - **One web UI** for every node and session: live terminals (xterm.js over WebSocket), GPU/CPU/memory, start/stop/restart, new sessions from empty folders, existing folders or git clones.
 - **One-line workers.** `curl … | sudo bash` on any Linux box installs Docker (and the NVIDIA Container Toolkit if there's a GPU), joins your Tailscale tailnet, pulls the agent image and enrolls with the control plane.
 - **Sessions that don't die.** Each project folder runs one Claude Code session in tmux inside the worker container, with `--dangerously-skip-permissions`, **Remote Control** on (so it also shows up in claude.ai/code and the Claude app), and `--continue` so the folder's conversation resumes after restarts, crashes and reboots.
+- **One drive for every workspace.** Each node shares its workspace over SMB on the tailnet; Settings → Drive gives a one-line command that mounts all of them as one network drive on Windows (`W:`) or Linux (`/mnt/fleet`), back after every reboot. Files are read and written directly on the node they live on.
 - **Claude Code does the rest.** Fleet only provisions and supervises. Talking to sessions from a phone, sessions messaging each other across nodes (`ListAgents`/`SendMessage`), push notifications and session status all come from Claude Code itself through Remote Control. Fleet doesn't rebuild those.
 
 ```
@@ -18,9 +19,10 @@ A self-hosted control plane for running many [Claude Code](https://claude.com/cl
 | --- | --- |
 | `server/` | Control plane: Express + `ws`, SQLite, static SPA in `server/public` |
 | `agent/` | Worker image: Ubuntu 24.04, Node 22, Python, uv, gh, build tools, Claude Code, the agent daemon, `fleet` CLI |
+| `drive/` | Drive image (Samba + Tailscale) that each agent runs next to itself, and the Linux mount script |
 | `install.sh` | One-line worker installer |
 | `deploy/unraid/` | Compose file for the control plane on Unraid |
-| `.github/workflows/images.yml` | Builds `ghcr.io/<owner>/claude-fleet-server` and `claude-fleet-agent` |
+| `.github/workflows/images.yml` | Builds `ghcr.io/<owner>/claude-fleet-server`, `claude-fleet-agent` and `claude-fleet-drive` |
 
 ## Running the control plane
 
@@ -57,6 +59,10 @@ On the worker, `fleet-worker status|logs|update|shell|uninstall` manages the ins
 
 - If the host is already on the tailnet and can reach the server, the agent uses host networking.
 - Otherwise a `tailscale/tailscale` sidecar container joins the tailnet as `fleet-<name>` and the agent shares its network namespace. Only outbound connections are needed: the agent dials the control plane.
+
+### Drive
+
+Every agent runs a `claude-fleet-drive` container next to itself. It joins the tailnet as `fleet-drive-<node>` (with the Tailscale auth key from Settings) and shares the node's workspace as `\\<its Tailscale IP>\workspace`, user `fleet`, files owned like the sessions' own. Every drive also serves a `fleet` share whose folders are DFS links to each node's `workspace`, so a computer mounts one share and then talks to every node directly; nothing passes through the control plane. SMB is reachable from tailnet addresses only and needs SMB 3; WireGuard already encrypts the traffic, so SMB encryption is off. Kernel oplocks keep a client's cache honest when a session edits a file. Linux kernels without CIFS DFS support get one mount per node instead.
 
 ## Security model
 

@@ -34,6 +34,8 @@ seed('repo', 'FLEET_REPO');
 seed('repo_branch', 'FLEET_REPO_BRANCH');
 seed('agent_image', 'FLEET_AGENT_IMAGE');
 seed('canonical_url', 'FLEET_CANONICAL_URL');
+// The fleet drive's SMB password (user "fleet"), handed to every node's drive container.
+if (!db.get('drive_password')) db.set('drive_password', crypto.randomBytes(18).toString('base64url').replace(/[-_]/g, 'x'));
 if (process.env.FLEET_ADMIN_PASSWORD && !db.get('admin_password')) {
   db.set('admin_password', hashPassword(process.env.FLEET_ADMIN_PASSWORD));
   log('admin password initialised from FLEET_ADMIN_PASSWORD');
@@ -74,7 +76,7 @@ app.get('/healthz', (req, res) => res.json({ ok: true, version: VERSION }));
 
 // Browsers use only the canonical URL (e.g. https://agent.example.com through the
 // reverse proxy). Worker traffic is exempt so agents can keep their direct URL.
-const AGENT_PATHS = /^\/(healthz|install\.sh|api\/agent\/|ws\/agent)/;
+const AGENT_PATHS = /^\/(healthz|install\.sh|drive\.sh|api\/agent\/|ws\/agent)/;
 app.use((req, res, next) => {
   const canonical = db.get('canonical_url');
   if (!canonical || AGENT_PATHS.test(req.path)) return next();
@@ -101,6 +103,13 @@ app.get('/download/android', (req, res) => {
 app.get('/install.sh', (req, res) => {
   const p = path.join(ROOT, 'install.sh');
   if (!fs.existsSync(p)) return res.status(404).send('# install.sh not bundled\n');
+  res.type('text/x-shellscript').send(fs.readFileSync(p));
+});
+
+// Linux mount script for the fleet drive (the command in Settings → Drive passes its arguments).
+app.get('/drive.sh', (req, res) => {
+  const p = path.join(ROOT, 'drive-mount-linux.sh');
+  if (!fs.existsSync(p)) return res.status(404).send('# drive.sh not bundled\n');
   res.type('text/x-shellscript').send(fs.readFileSync(p));
 });
 
@@ -181,7 +190,7 @@ api.patch('/nodes/:id', wrap((req, res) => {
     throw Object.assign(new Error('name already in use'), { status: 409 });
   }
   db.raw.prepare('UPDATE nodes SET name = ? WHERE id = ?').run(name, req.params.id);
-  hub.sendConfig(req.params.id);
+  hub.broadcastConfig(); // drive links are named after nodes
   hub.pushState();
   res.json({ ok: true });
 }));
@@ -192,6 +201,7 @@ api.delete('/nodes/:id', wrap((req, res) => {
   hub.disconnectNode(row.id, 'node removed from fleet');
   db.raw.prepare('DELETE FROM nodes WHERE id = ?').run(row.id);
   db.event('warn', null, `node ${row.name} removed`);
+  hub.broadcastConfig(); // drops its drive link
   hub.pushState();
   res.json({ ok: true });
 }));
@@ -280,6 +290,44 @@ api.post('/password', wrap((req, res) => {
   const token = auth.issue(req.headers['user-agent']);
   res.setHeader('Set-Cookie', auth.cookie(token, SECURE_COOKIE));
   res.json({ ok: true });
+}));
+
+// ----- fleet drive -----
+// The drive a client mounts is any node's "fleet" share (DFS root); drive_root picks which.
+function driveInfo() {
+  const nodes = hub.driveNodes();
+  const ready = nodes.filter((n) => n.drive?.ip);
+  const want = db.get('drive_root');
+  const root = ready.find((n) => n.name === want) || ready.find((n) => n.drive.state === 'online') || ready[0] || null;
+  const password = db.get('drive_password', '');
+  let commands = null;
+  if (root) {
+    const hosts = [...new Set([root.drive.ip, ...ready.map((n) => n.drive.ip)])];
+    const base = (db.get('canonical_url') || settingsDefaults().public_url || '').replace(/\/$/, '');
+    commands = {
+      windows: `$p='${password}'; foreach ($h in ${hosts.map((h) => `'${h}'`).join(',')}) { cmdkey /add:$h /user:fleet /pass:$p | Out-Null }; net use W: \\${root.drive.ip}\fleet /persistent:yes`,
+      linux: `curl -fsSL ${base}/drive.sh | sudo bash -s -- --root ${root.drive.ip} --password '${password}' --nodes ${ready.map((n) => `${n.name}=${n.drive.ip}`).join(',')}`,
+    };
+  }
+  return {
+    root: root?.name || null,
+    nodes: nodes.map((n) => ({ name: n.name, online: n.online, ...(n.drive || { state: 'off' }) })),
+    passwordSet: !!password,
+    commands,
+  };
+}
+api.get('/drive', (req, res) => res.json(driveInfo()));
+api.put('/drive', wrap((req, res) => {
+  const root = String(req.body?.root || '');
+  if (root && !hub.driveNodes().some((n) => n.name === root)) throw Object.assign(new Error('no such node'), { status: 400 });
+  db.set('drive_root', root || null);
+  res.json(driveInfo());
+}));
+api.post('/drive/password', wrap((req, res) => {
+  db.set('drive_password', crypto.randomBytes(18).toString('base64url').replace(/[-_]/g, 'x'));
+  hub.broadcastConfig();
+  db.event('warn', null, 'drive password changed; reconnect computers with the new command');
+  res.json(driveInfo());
 }));
 
 // events

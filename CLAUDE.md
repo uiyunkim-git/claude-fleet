@@ -21,6 +21,8 @@ secrets, people) live in `CLAUDE.local.md`, which is gitignored.
 | `agent/src/sessions.js` | Session lifecycle in tmux (`tmux -L fleet`), workspace folders, GitHub repo create/clone, session status from `claude agents --json`, startup-dialog guard |
 | `agent/bin/fleet` | CLI inside sessions: `new`, `start`, `stop` (sessions on any node, via the hub's `fleet.session` request), `update`, `server-update` |
 | `agent/bin/fleet-session` | Launches `claude --dangerously-skip-permissions --remote-control ... [--continue]` |
+| `agent/src/drive.js` | Runs and configures the node's `claude-fleet-drive` container (`docker run`/`exec`), reports its status as `info.drive` |
+| `drive/` | Drive image: `fleet-drive` (entrypoint: tailscaled + smbd, applies `/drive/conf.json`), `fleet-drive-apply` (agent hands config via stdin), `mount-linux.sh` (served as `/drive.sh`) |
 | `install.sh` | Worker installer: writes `.env` + `docker-compose.yml` into the install dir, Tailscale sidecar or host network, GPU, host Docker. Also installs the `fleet-worker` helper. Without root (docker group only) it installs into `~/claude-fleet` and skips installing Docker/NVIDIA toolkit |
 | `deploy/unraid/docker-compose.yml` | Control plane compose for an Unraid host behind a reverse proxy |
 | `android/` | WebView app (plain Java, no AndroidX). `build-apk.sh` builds a signed APK in Docker |
@@ -56,6 +58,10 @@ RPC allowlist.
 - Bind mounts given to the host Docker daemon use host paths. Inside a worker, `/workspace` is also
   mounted at `$FLEET_HOST_WORKSPACE`; scripts that call `docker run -v` must translate `/workspace/...`
   to that (see `hostpath()` in `android/build-apk.sh` and `qa/run.sh`).
+- The drive: the hub's `driveConfig()` (password, Tailscale key, one link per node by Tailscale IP) goes to
+  every agent with the config; a drive whose IP changes triggers `broadcastConfig()`. Samba can't bind to
+  Tailscale's /32 interface, so it listens everywhere with `hosts allow` set to tailnet ranges. Keep SMB
+  signing negotiable (Windows 11 24H2 requires it). The Unraid kernel's CIFS can't follow DFS links.
 - Never commit secrets. The repo is public.
 
 ## Releasing
