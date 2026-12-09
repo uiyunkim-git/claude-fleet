@@ -823,10 +823,6 @@ function driveCard() {
   const box = (cmd) => { const b = h('button.btn.sm.copy', { onclick: () => copyText(cmd, b) }, icon('copy'), 'Copy'); return h('div.codebox', cmd, b); };
   const STATE = { online: ['ok', 'Online'], starting: ['warn', 'Starting'], error: ['err', 'Error'], unavailable: ['', 'Unavailable'], off: ['', 'Not started'] };
   const render = (d) => {
-    const ready = d.nodes.filter((n) => n.ip);
-    const rootSel = h('select.input', { style: { maxWidth: '220px' }, onchange: async () => {
-      try { render(await api('/drive', { method: 'PUT', body: { root: rootSel.value } })); toast('Saved'); } catch (e) { toast(e.message, 'err'); }
-    } }, ready.map((n) => h('option', { value: n.name, selected: n.name === d.root }, n.name)));
     mount(body,
       h('div.list', d.nodes.map((n) => {
         const [cls, label] = STATE[n.state] || ['', n.state];
@@ -840,7 +836,9 @@ function driveCard() {
       !d.commands
         ? h('p.muted', { style: { marginTop: '14px' } }, 'No node\'s drive is online yet. A node starts its drive after its agent is updated.')
         : h('div', { style: { marginTop: '16px' } },
-          h('div.row.wrap', { style: { marginBottom: '14px' } }, h('span.small.grow', 'Drive served from'), rootSel),
+          h('p.small', { style: { margin: '0 0 14px' } }, d.rootIsControlPlane
+            ? `Connects through ${d.root}, the machine running this control plane.`
+            : `Connects through ${d.root} (the control plane's own machine has no drive running).`),
           h('h3.small', { style: { margin: '0 0 6px' } }, 'Windows'),
           box(d.commands.windows),
           h('p.faint.small', 'Run once in PowerShell. W: comes back by itself at every sign-in. Run it again after a new node joins, so Windows has its sign-in too.'),

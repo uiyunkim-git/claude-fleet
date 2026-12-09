@@ -299,14 +299,24 @@ const IMAGE_PATHS = {
 };
 
 // ----- fleet drive -----
-// The drive a client mounts is any node's "fleet" share (DFS root); drive_root picks which.
+// The drive a client mounts is a node's "fleet" share (DFS root: the folder list; file traffic
+// goes straight to each node). It is served by the node on the control plane's own machine,
+// recognised by its Tailscale IP being the one the control plane is reached at.
+function controlPlaneIps() {
+  const ips = new Set();
+  for (const u of [process.env.FLEET_PUBLIC_URL, db.get('public_url'), process.env.TAILSCALE_IP]) {
+    try { if (u) ips.add(u.includes('://') ? new URL(u).hostname : u); } catch {}
+  }
+  return ips;
+}
 function driveInfo() {
   const nodes = hub.driveNodes();
   const ready = nodes.filter((n) => n.drive?.ip);
-  const want = db.get('drive_root');
-  // Default: the first node that joined the fleet (usually the main machine), if its drive is up.
+  const ips = controlPlaneIps();
+  const home = nodes.find((n) => ips.has(n.tailscaleIp));
+  // Otherwise the first node that joined the fleet whose drive is up.
   const byAge = [...ready].sort((a, b) => a.created - b.created);
-  const root = ready.find((n) => n.name === want) || byAge.find((n) => n.drive.state === 'online') || byAge[0] || null;
+  const root = (home?.drive?.ip ? home : null) || byAge.find((n) => n.drive.state === 'online') || byAge[0] || null;
   const password = db.get('drive_password', '');
   let commands = null;
   if (root) {
@@ -319,18 +329,13 @@ function driveInfo() {
   }
   return {
     root: root?.name || null,
+    rootIsControlPlane: !!root && root === home,
     nodes: nodes.map((n) => ({ name: n.name, online: n.online, ...(n.drive || { state: 'off' }) })),
     passwordSet: !!password,
     commands,
   };
 }
 api.get('/drive', (req, res) => res.json(driveInfo()));
-api.put('/drive', wrap((req, res) => {
-  const root = String(req.body?.root || '');
-  if (root && !hub.driveNodes().some((n) => n.name === root)) throw Object.assign(new Error('no such node'), { status: 400 });
-  db.set('drive_root', root || null);
-  res.json(driveInfo());
-}));
 api.post('/drive/password', wrap((req, res) => {
   db.set('drive_password', crypto.randomBytes(18).toString('base64url').replace(/[-_]/g, 'x'));
   hub.broadcastConfig();

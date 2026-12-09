@@ -134,9 +134,9 @@ export class Hub {
   // A node keeps its link while it is offline; its folder just can't be opened until it's back.
   driveNodes() {
     return this.stmts.nodes.all().map((r) => {
-      let d = null;
-      try { d = JSON.parse(r.info || '{}').drive || null; } catch {}
-      return { id: r.id, name: r.name, created: r.created, online: this.agents.has(r.id), drive: d };
+      let info = {};
+      try { info = JSON.parse(r.info || '{}'); } catch {}
+      return { id: r.id, name: r.name, created: r.created, online: this.agents.has(r.id), tailscaleIp: info.tailscaleIp || null, drive: info.drive || null };
     });
   }
 
