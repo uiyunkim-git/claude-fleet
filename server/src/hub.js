@@ -272,7 +272,15 @@ export class Hub {
           if (has.length !== 1) throw new Error(has.length ? `${args.name} exists on ${has.map((r) => r.name).join(' and ')}; use <node>/<name>` : `no session named ${args.name}`);
           node = has[0];
         }
-        const result = await this.rpc(node.id, `session.${action}`, args, action === 'create' ? 300_000 : RPC_TIMEOUT);
+        let result = await this.rpc(node.id, `session.${action}`, args, action === 'create' ? 300_000 : RPC_TIMEOUT);
+      // A node nobody has signed in to Claude on runs sessions that never reach Remote Control,
+      // so they never show up in ListAgents. Say so instead of leaving the caller waiting.
+      let loggedIn = null;
+      try { loggedIn = JSON.parse(node.info || '{}').claude?.loggedIn; } catch {}
+      if (action !== 'stop' && loggedIn === false) {
+        const warning = `${node.name} is not signed in to Claude, so ${args.name} won't appear in ListAgents. Ask the user to open ${node.name} in the web UI and use "Sign in to Claude", then restart the session (fleet stop/start).`;
+        result = { ...(result && typeof result === 'object' ? result : { ok: result }), warning };
+      }
         const text = `${self.name}/${params.from || '?'} ${{ create: 'created', start: 'started', stop: 'stopped' }[action]} session ${node.name}/${args.name}`;
         this.db.event('info', node.id, text);
         this.broadcast({ t: 'event', nodeId: node.id, level: 'info', text, ts: Date.now() });

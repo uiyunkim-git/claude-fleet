@@ -58,11 +58,13 @@ const usage = `usage:
       const r = await call('/session', { action: 'create', node, args, from: me || 'shell' });
       const s = r.result || {};
       console.log(`created ${node}/${s.name} in /workspace/${s.folder}${s.github ? ` (github.com/${s.github})` : ''}; it shows up in ListAgents once Claude has started`);
+      if (s.warning) console.error(`warning: ${s.warning}`);
     } else if (cmd === 'start' || cmd === 'stop') {
       const m = /^(?:([^/\s]+)\/)?([^/\s]+)$/.exec(rest[0] || '');
       if (!m || rest.length !== 1) { console.error(usage); process.exit(2); }
-      await call('/session', { action: cmd, node: m[1] || null, args: { name: m[2] }, from: me || 'shell' });
+      const r = await call('/session', { action: cmd, node: m[1] || null, args: { name: m[2] }, from: me || 'shell' });
       console.log(`${cmd === 'start' ? 'started' : 'stopped'} ${m[1] ? `${m[1]}/` : ''}${m[2]}`);
+      if (r.result?.warning) console.error(`warning: ${r.result.warning}`);
     } else if (cmd === 'update') {
       const r = await call('/update');
       console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);
