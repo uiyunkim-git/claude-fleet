@@ -238,6 +238,7 @@ const handlers = {
   'session.stop': (p) => sessions.stop(p.name),
   'session.restart': (p) => sessions.restart(p.name),
   'session.remove': (p) => sessions.remove(p.name),
+  'session.delete': (p) => sessions.deleteSession(p.name, { force: !!p.force }),
   'session.update': (p) => sessions.update(p.name, p),
   'workspace.list': () => sessions.workspaceList(),
   'workspace.delete': (p) => sessions.deleteFolder(p.folder, { history: !!p.history }),
@@ -469,7 +470,7 @@ function startLocalApi() {
       if (req.url === '/server-update') return reply(200, { result: await request('fleet.serverUpdate', { from: p.from || 'shell' }) });
       if (req.url === '/session') {
         const params = { action: p.action, node: p.node || null, args: p.args || {}, from: p.from || 'shell' };
-        return reply(200, { result: await request('fleet.session', params, p.action === 'create' ? 310_000 : 40_000) });
+        return reply(200, { result: await request('fleet.session', params, p.action === 'create' || p.action === 'delete' ? 310_000 : 40_000) });
       }
       reply(404, { error: 'not found' });
     } catch (e) {

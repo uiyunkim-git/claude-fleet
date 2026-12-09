@@ -29,6 +29,9 @@ const usage = `usage:
       --model <model>                     model for this session (default: the node's)
   fleet start [<node>/]<name>           start a stopped session (the node is found if the name is unique)
   fleet stop [<node>/]<name>            stop a session (folder and conversation are kept)
+  fleet rm [<node>/]<name> [--force]    delete a session made with "fleet new", with its folder and
+                                        conversation (refuses uncommitted or unpushed git work
+                                        unless --force; sessions the user made are left alone)
   fleet update                          pull the latest agent image and restart this node's agent
                                         (every session on the node restarts and resumes)
   fleet server-update                   update the central control plane (web UI) to the latest image`;
@@ -65,6 +68,14 @@ const usage = `usage:
       const r = await call('/session', { action: cmd, node: m[1] || null, args: { name: m[2] }, from: me || 'shell' });
       console.log(`${cmd === 'start' ? 'started' : 'stopped'} ${m[1] ? `${m[1]}/` : ''}${m[2]}`);
       if (r.result?.warning) console.error(`warning: ${r.result.warning}`);
+    } else if (cmd === 'rm') {
+      const force = rest.includes('--force');
+      const args = rest.filter((a) => a !== '--force');
+      const m = /^(?:([^/\s]+)\/)?([^/\s]+)$/.exec(args[0] || '');
+      if (!m || args.length !== 1) { console.error(usage); process.exit(2); }
+      const r = await call('/session', { action: 'delete', node: m[1] || null, args: { name: m[2], force }, from: me || 'shell' });
+      const d = r.result || {};
+      console.log(`deleted ${m[1] ? `${m[1]}/` : ''}${m[2]}${d.folderDeleted ? ` with /workspace/${d.folder} and its conversation` : ` (its folder /workspace/${d.folder} was not made by it, so it was kept)`}`);
     } else if (cmd === 'update') {
       const r = await call('/update');
       console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);

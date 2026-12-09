@@ -259,7 +259,7 @@ export class Hub {
       case 'fleet.session': {
         // `fleet new|start|stop` from a session: create or run a session on any node.
         const action = String(params.action || '');
-        if (!['create', 'start', 'stop'].includes(action)) throw new Error(`unknown session action ${action}`);
+        if (!['create', 'start', 'stop', 'delete'].includes(action)) throw new Error(`unknown session action ${action}`);
         const rows = this.stmts.nodes.all();
         const args = params.args || {};
         let node;
@@ -272,16 +272,18 @@ export class Hub {
           if (has.length !== 1) throw new Error(has.length ? `${args.name} exists on ${has.map((r) => r.name).join(' and ')}; use <node>/<name>` : `no session named ${args.name}`);
           node = has[0];
         }
-        let result = await this.rpc(node.id, `session.${action}`, args, action === 'create' ? 300_000 : RPC_TIMEOUT);
+        if (action === 'delete' && node.id === conn.nodeId && args.name === params.from) throw new Error('a session cannot delete itself');
+      if (action === 'create') args.createdBy = `${self.name}/${params.from || '?'}`;
+      let result = await this.rpc(node.id, `session.${action}`, args, action === 'create' || action === 'delete' ? 300_000 : RPC_TIMEOUT);
       // A node nobody has signed in to Claude on runs sessions that never reach Remote Control,
       // so they never show up in ListAgents. Say so instead of leaving the caller waiting.
       let loggedIn = null;
       try { loggedIn = JSON.parse(node.info || '{}').claude?.loggedIn; } catch {}
-      if (action !== 'stop' && loggedIn === false) {
+      if ((action === 'create' || action === 'start') && loggedIn === false) {
         const warning = `${node.name} is not signed in to Claude, so ${args.name} won't appear in ListAgents. Ask the user to open ${node.name} in the web UI and use "Sign in to Claude", then restart the session (fleet stop/start).`;
         result = { ...(result && typeof result === 'object' ? result : { ok: result }), warning };
       }
-        const text = `${self.name}/${params.from || '?'} ${{ create: 'created', start: 'started', stop: 'stopped' }[action]} session ${node.name}/${args.name}`;
+        const text = `${self.name}/${params.from || '?'} ${{ create: 'created', start: 'started', stop: 'stopped', delete: 'deleted' }[action]} session ${node.name}/${args.name}${action === 'delete' && result?.folderDeleted ? ` and /workspace/${result.folder}` : ''}`;
         this.db.event('info', node.id, text);
         this.broadcast({ t: 'event', nodeId: node.id, level: 'info', text, ts: Date.now() });
         return result;

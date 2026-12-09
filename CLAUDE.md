@@ -19,7 +19,7 @@ secrets, people) live in `CLAUDE.local.md`, which is gitignored.
 | `server/public/` | Vanilla-JS SPA, no build step. `app.js` shell/router/drawer, `views.js` pages and dialogs, `updates.js` update UI, `resources.js` metrics UI, `terminal.js` xterm, `lib.js` `h()` DOM helper |
 | `agent/src/index.js` | Agent: enrollment, hub connection, RPC handlers, terminals (node-pty to tmux), config apply (writes `~/.fleet/env`, git config, managed `/etc/claude-code/CLAUDE.md`), self-update, local API at `~/.fleet/agent.sock` |
 | `agent/src/sessions.js` | Session lifecycle in tmux (`tmux -L fleet`), workspace folders, GitHub repo create/clone, session status from `claude agents --json`, startup-dialog guard |
-| `agent/bin/fleet` | CLI inside sessions: `new`, `start`, `stop` (sessions on any node, via the hub's `fleet.session` request), `update`, `server-update` |
+| `agent/bin/fleet` | CLI inside sessions: `new`, `start`, `stop`, `rm` (sessions on any node, via the hub's `fleet.session` request; `rm` only deletes sessions made with `fleet new`, recorded as `createdBy`), `update`, `server-update` |
 | `agent/bin/fleet-session` | Launches `claude --dangerously-skip-permissions --remote-control ... [--continue]` |
 | `agent/src/drive.js` | Runs and configures the node's `claude-fleet-drive` container (`docker run`/`exec`), reports its status as `info.drive` |
 | `drive/` | Drive image: `fleet-drive` (entrypoint: tailscaled + smbd, applies `/drive/conf.json`), `fleet-drive-apply` (agent hands config via stdin), `mount-linux.sh` (served as `/drive.sh`) |

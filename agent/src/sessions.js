@@ -93,12 +93,14 @@ export class Sessions {
 
   // ---------- lifecycle ----------
 
-  async create({ name, folder, git, github, start = true, model }) {
+  async create({ name, folder, git, github, start = true, model, createdBy }) {
     name = String(name || '').trim();
     if (!NAME_RE.test(name) || RESERVED.test(name)) throw new Error('name: letters, digits, . _ - (max 48, not starting with _)');
     if (this.get(name)) throw new Error(`session ${name} already exists`);
     folder = String(folder || name).trim().replace(/^\/+|\/+$/g, '');
     const dir = this.folderPath(folder);
+    // Whether this session brings its own folder (so `fleet rm` may delete it with the session).
+    const ownsFolder = !fs.existsSync(dir) || fs.readdirSync(dir).length === 0;
     let repo = null;
     if (github?.mode === 'new') {
       repo = await this.createGithubRepo(name, dir, github);
@@ -115,7 +117,7 @@ export class Sessions {
     } else {
       fs.mkdirSync(dir, { recursive: true });
     }
-    this.registry.push({ name, folder, desired: start ? 'running' : 'stopped', created: Date.now(), model: model || null, github: repo });
+    this.registry.push({ name, folder, desired: start ? 'running' : 'stopped', created: Date.now(), model: model || null, github: repo, createdBy: createdBy || null, ownsFolder });
     this.save();
     if (start) await this.start(name);
     this.report(true);
@@ -270,6 +272,36 @@ export class Sessions {
     await this.refresh();
     this.report(true);
     return true; // the folder and the conversation history are kept
+  }
+
+  // `fleet rm`: delete a session another session made with `fleet new`, with the folder it came
+  // with and its conversation history. Sessions the user made are left to the user. Work that only
+  // exists here (uncommitted or unpushed git changes) needs force.
+  async deleteSession(name, { force = false } = {}) {
+    const s = this.get(name);
+    if (!s) throw new Error(`no session ${name}`);
+    if (!s.createdBy) throw new Error(`${name} was not created with "fleet new"; only the user deletes it (web UI)`);
+    const dir = this.folderPath(s.folder);
+    const deleteFolder = s.ownsFolder && fs.existsSync(dir) && path.dirname(dir) === this.workspace;
+    if (deleteFolder && !force && fs.existsSync(path.join(dir, '.git'))) {
+      const env = this.sessionEnv();
+      const problems = [];
+      const st = await run('git', ['-C', dir, 'status', '--porcelain'], { allowFail: true, env });
+      if (st.stdout.trim()) problems.push(`${st.stdout.trim().split('\n').length} uncommitted change(s)`);
+      const up = await run('git', ['-C', dir, 'rev-list', '--count', '@{u}..HEAD'], { allowFail: true, env });
+      if (up.code !== 0) {
+        const any = await run('git', ['-C', dir, 'rev-list', '--count', 'HEAD'], { allowFail: true, env });
+        if (any.code === 0 && Number(any.stdout.trim()) > 0) problems.push('commits on a branch that was never pushed');
+      } else if (Number(up.stdout.trim()) > 0) problems.push(`${up.stdout.trim()} unpushed commit(s)`);
+      if (problems.length) throw new Error(`${name} has ${problems.join(' and ')} in /workspace/${s.folder}; push it first, or use --force to delete anyway`);
+    }
+    await this.remove(name);
+    if (deleteFolder) await this.deleteFolder(s.folder, { history: true });
+    else await fs.promises.rm(claudeProjectDir(this.home, dir), { recursive: true, force: true }).catch(() => {});
+    delete this.titles[name];
+    writeJsonAtomic(this.titlesFile, this.titles, 0o644);
+    log(`deleted session ${name}${deleteFolder ? ` with /workspace/${s.folder}` : ''} (fleet rm)`);
+    return { name, folder: s.folder, folderDeleted: deleteFolder };
   }
 
   // Claude Code tracks each session's status itself (busy, waiting for input,
