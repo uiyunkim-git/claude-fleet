@@ -59,6 +59,17 @@ function stepper(steps, active, startedAt) {
     startedAt && h('div.faint.small', { style: { marginTop: '6px' } }, `Started ${ago(startedAt)}. This usually takes 1–5 minutes; you can leave this page.`));
 }
 
+// "Latest" is the newest commit that changes this image (equal to Installed when up to date);
+// newer commits that only touch other parts of the repo are counted on a line of their own.
+function latestRow(latest, a, what, waiting) {
+  const e = a?.effective || latest;
+  if (!e) return h('div', h('span.faint', 'Latest'), h('span.faint', waiting));
+  const n = a?.effective ? a.unrelated || 0 : 0;
+  return h('div', h('span.faint', 'Latest'), h('span',
+    h('code', e.short), ` · ${e.message}${e.date ? ` · ${ago(Date.parse(e.date))}` : ''}`,
+    n > 0 ? h('div.faint.small', `${n} newer commit${n === 1 ? '' : 's'} after it ${n === 1 ? 'doesn\'t' : 'don\'t'} change ${what}`) : null));
+}
+
 function commitList(commits) {
   if (!commits?.length) return null;
   return h('details.changes', h('summary', `What's new (${commits.length})`),
@@ -86,7 +97,7 @@ export function agentCard(n) {
 
   const rows = h('div.kv',
     h('div', h('span.faint', 'Installed'), h('span', n.info?.build ? h('code', short(n.info.build)) : h('span.faint', 'older build (version unknown)'), n.info?.agentVersion ? ` · v${n.info.agentVersion}` : '')),
-    h('div', h('span.faint', 'Latest'), latest ? h('span', h('code', latest.short), ` · ${latest.message} · ${ago(Date.parse(latest.date))}`) : h('span.faint', upd.data?.error ? 'GitHub not reachable' : 'Checking…')),
+    latestRow(latest, s.a, 'the agent', upd.data?.error ? 'GitHub not reachable' : 'Checking…'),
     h('div', h('span.faint', 'Claude Code'), h('span', cl?.version || n.info?.claude?.version || '—',
       cl?.outdated ? h('span.faint', ` · ${cl.latest} available `) : cl?.latest ? h('span.faint', ' · latest') : null,
       cl?.outdated && h('button.btn.sm', { style: { marginLeft: '6px' }, onclick: (e) => busy(e.currentTarget, () => rpc(n.id, 'claude.update'), 'Claude Code updated. Restart a session to use the new version.') }, 'Update'))));
@@ -113,7 +124,7 @@ export function agentCard(n) {
         h('div', h('button.btn.primary', { disabled: !n.online, onclick: (e) => startUpdate(e.currentTarget) }, icon('download'), 'Update agent')));
       break;
     case 'current':
-      status = h('div.notice.ok', icon('check', 14), s.a.count ? ' Up to date. Newer commits don\'t change the agent.' : ' Up to date.');
+      status = h('div.notice.ok', icon('check', 14), ' Up to date.');
       break;
     case 'unknown':
       status = h('div.stack', { style: { gap: '8px' } }, h('div.notice.info', h('b', 'Update recommended. '), 'This agent predates version tracking, so it can\'t be compared with the latest build. Updating installs the latest build and turns on version checks.'), h('div', h('button.btn.primary', { disabled: !n.online, onclick: (e) => startUpdate(e.currentTarget) }, icon('download'), 'Update agent')));
@@ -144,7 +155,7 @@ export function controlPlaneCard(onRerender) {
     });
     const rows = h('div.kv',
       h('div', h('span.faint', 'Installed'), h('span', info.build ? h('code', short(info.build)) : h('span.faint', 'local build'), ` · v${info.version} · running since ${ago(info.startedAt)}`)),
-      h('div', h('span.faint', 'Latest'), latest ? h('span', h('code', latest.short), ` · ${latest.message} · ${ago(Date.parse(latest.date))}`) : h('span.faint', 'Checking…')));
+      latestRow(latest, st, 'the control plane', 'Checking…'));
     let status;
     if (updating) {
       const phase = !store.connected ? 1 : cpWatch?.phase === 'reconnected' ? 2 : 0;
@@ -160,7 +171,7 @@ export function controlPlaneCard(onRerender) {
         h('div.notice.info', h('b', `${st.count ?? 'Newer'} change${st.count === 1 ? '' : 's'} available.`)),
         commitList(st.commits), h('div', btn));
     } else if (st?.state === 'current') {
-      status = h('div.notice.ok', icon('check', 14), st.count ? ' Up to date. Newer commits don\'t change the control plane.' : ' Up to date.');
+      status = h('div.notice.ok', icon('check', 14), ' Up to date.');
     } else {
       status = h('div.row.wrap', h('span.faint.small', info.canUpdate ? 'Version unknown (local build).' : 'Self-update needs the Docker socket and FLEET_SERVER_DIR.'), info.canUpdate && btn);
     }

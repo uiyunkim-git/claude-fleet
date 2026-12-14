@@ -64,10 +64,30 @@ export function createUpdates(db, log) {
         const c = await gh(`/repos/${repo()}/compare/${sha}...${latest.sha}`);
         const files = (c.files || []).map((f) => f.filename);
         // The compare API lists at most 300 files; with more, assume this image changed.
-        const touches = !paths || files.length >= 300 || files.some((f) => paths.some((p) => f === p || f.startsWith(p)));
+        const hit = (list) => list.some((f) => paths.some((p) => f === p || f.startsWith(p)));
+        const touches = !paths || files.length >= 300 || hit(files);
+        const state = c.status === 'behind' || c.status === 'identical' || !touches ? 'current' : 'behind';
+        const info = (x) => x && { sha: x.sha, short: x.sha.slice(0, 7), message: x.commit.message.split('\n')[0], date: x.commit.committer?.date || x.commit.author?.date };
+        // `effective`: the newest commit that changes this image (what "Latest" means for it);
+        // `unrelated`: how many newer commits after it don't. Up to date: that is the installed build.
+        let effective = null;
+        let unrelated = 0;
+        const newer = (c.commits || []).slice().reverse();
+        if (state === 'current') {
+          effective = info(c.base_commit);
+          unrelated = c.ahead_by || 0;
+        } else if (paths) {
+          for (let i = 0; i < Math.min(newer.length, 20); i++) {
+            const one = await gh(`/repos/${repo()}/commits/${newer[i].sha}`).catch(() => null);
+            const fl = (one?.files || []).map((f) => f.filename);
+            if (!one || fl.length >= 300 || hit(fl)) { effective = info(newer[i]); unrelated = i; break; }
+          }
+        }
         compares.set(key, {
-          state: c.status === 'behind' || c.status === 'identical' || !touches ? 'current' : 'behind',
+          state,
           build: sha.slice(0, 7),
+          effective,
+          unrelated,
           count: c.ahead_by,
           commits: (c.commits || []).slice(-20).reverse().map((x) => ({
             sha: x.sha.slice(0, 7),
