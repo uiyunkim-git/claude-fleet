@@ -2,7 +2,7 @@ import { h, mount, icon, api, rpc, toast, busy, modal, confirmDialog, popupMenu,
 import { store } from './store.js';
 import { TerminalView, keybar } from './terminal.js';
 import { resourcesPanel, resourcesCompact } from './resources.js';
-import { agentCard, agentChip, agentStatus, controlPlaneCard, updatesBanner, nodesBehind, loadUpdates } from './updates.js';
+import { agentCard, agentChip, agentStatus, controlPlaneCard, updatesBanner, nodesBehind, loadUpdates, claudeUpdateButton } from './updates.js';
 
 const page = (...c) => h('div.page', ...c);
 const pageHead = (title, sub, ...actions) => h('div.page-head', h('div.grow', h('h1', title), sub && h('p', sub)), actions.length > 0 && h('div.btn-row', actions));
@@ -444,8 +444,9 @@ export function nodes() {
     if (failed.length) toast(`Could not start the update on ${failed.join('; ')}`, 'err', 10000);
   };
   const updBtnSlot = h('span');
+  const claudeSlot = h('span');
   const el = page(pageHead('Nodes', 'Machines running the claude-fleet agent, connected over Tailscale.',
-    updBtnSlot,
+    claudeSlot, updBtnSlot,
     h('a.btn.primary', { href: '#/add' }, icon('plus'), 'Add worker')), grid);
   loadUpdates().catch(() => {});
   return {
@@ -454,6 +455,7 @@ export function nodes() {
       if (k !== 'state' && k !== 'updates') return;
       const behind = nodesBehind().length;
       const inProgress = store.nodes.filter((n) => agentStatus(n).kind === 'progress').length;
+      mount(claudeSlot, claudeUpdateButton());
       mount(updBtnSlot, inProgress
         ? h('span.badge.info', h('span.spinner.xs'), `Updating ${inProgress} node${inProgress > 1 ? 's' : ''}`)
         : h('button.btn', { disabled: !behind, title: behind ? '' : 'Every node runs the latest build', onclick: (e) => updateAll(e.currentTarget) }, icon('download'), behind ? `Update ${behind} node${behind > 1 ? 's' : ''}` : 'All up to date'));

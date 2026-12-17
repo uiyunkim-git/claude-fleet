@@ -246,9 +246,11 @@ const handlers = {
   'claude.logout': async () => { await run('claude', ['auth', 'logout'], { allowFail: true }); return refreshInfo(); },
   'claude.update': async () => {
     const r = await run('sudo', ['-n', 'npm', 'install', '-g', '@anthropic-ai/claude-code@latest'], { allowFail: true, timeout: 280_000 });
-    await refreshInfo();
+    const info = await refreshInfo();
     if (r.code !== 0) throw new Error(r.stderr.split('\n').slice(-5).join('\n'));
-    return 'updated';
+    const version = info?.claude?.version || (await claudeInfo()).version;
+    if (version) writeJsonAtomic(CLAUDE_PIN, { version, at: Date.now() }, 0o644);
+    return { version };
   },
   'node.refresh': () => refreshInfo(),
   'node.update': () => selfUpdate(),
@@ -480,12 +482,34 @@ function startLocalApi() {
   server.listen(SOCK, () => fs.chmodSync(SOCK, 0o600));
 }
 
+// Claude Code updated from the UI lives in the container's /usr/local, so recreating the container
+// (agent update) brings back the image's version. Reinstall the version the user last chose when the
+// image's is older, before sessions start.
+const CLAUDE_PIN = path.join(STATE_DIR, 'claude-version.json');
+const verLess = (a, b) => {
+  const pa = String(a).split('.').map(Number);
+  const pb = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) < (pb[i] || 0);
+  return false;
+};
+async function restoreClaude() {
+  const want = readJson(CLAUDE_PIN, null)?.version;
+  if (!want || !/^\d+\.\d+\.\d+/.test(want)) return;
+  const v = await run('claude', ['--version'], { allowFail: true, timeout: 20_000 });
+  const have = v.stdout.trim().split(' ')[0];
+  if (have && !verLess(have, want)) return;
+  log(`claude: image has ${have || 'none'}, reinstalling ${want} (updated from the UI earlier)`);
+  const r = await run('sudo', ['-n', 'npm', 'install', '-g', `@anthropic-ai/claude-code@${want}`], { allowFail: true, timeout: 280_000 });
+  if (r.code !== 0) log(`claude: reinstall failed: ${r.stderr.trim().split('\n').slice(-2).join(' ')}`);
+}
+
 // ---------- main ----------
 async function main() {
   log(`claude-fleet agent ${VERSION}; server ${SERVER}; workspace ${WORKSPACE}`);
   fs.mkdirSync(WORKSPACE, { recursive: true });
   await applyConfig({});
   startLocalApi();
+  await restoreClaude().catch((e) => log(`claude restore: ${e.message}`));
   await sessions.reconcile().catch((e) => log(`reconcile: ${e.message}`));
   connectLoop();
 

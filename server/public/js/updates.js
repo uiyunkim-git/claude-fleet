@@ -38,6 +38,37 @@ export function agentStatus(n) {
 export const nodesBehind = () => store.nodes.filter((n) => n.online && ['behind', 'unknown'].includes(agentStatus(n).kind));
 export const serverBehind = () => upd.data?.server?.state === 'behind';
 
+// Claude Code on every node at once. It is installed in place; running sessions keep the version
+// they started with until they restart, and the agent reinstalls it if an agent update brings an older one.
+export const claudeBehind = () => store.nodes.filter((n) => n.online && upd.data?.nodes?.[n.id]?.claude?.outdated);
+let claudeRun = null; // { names, startedAt }
+export function claudeUpdateButton() {
+  if (claudeRun) return h('span.badge.info', h('span.spinner.xs'), `Updating Claude Code on ${claudeRun.names.length}`);
+  const targets = claudeBehind();
+  if (!targets.length) return null;
+  const run = async () => {
+    const list = claudeBehind();
+    if (!list.length) return;
+    const ok = await confirmDialog({
+      title: `Update Claude Code on ${list.length} node${list.length > 1 ? 's' : ''}?`,
+      text: `Installs Claude Code ${upd.data.claudeLatest} on ${list.map((n) => n.name).join(', ')}. Nothing restarts: running sessions keep their current version until they next restart, and new sessions use the new one.`,
+      confirm: 'Update',
+    });
+    if (!ok) return;
+    claudeRun = { names: list.map((n) => n.name), startedAt: Date.now() };
+    upd.onChange?.();
+    const res = await Promise.allSettled(list.map((n) => rpc(n.id, 'claude.update')));
+    claudeRun = null;
+    const failed = res.map((r, i) => (r.status === 'rejected' ? `${list[i].name}: ${String(r.reason?.message || r.reason).split('\n')[0]}` : null)).filter(Boolean);
+    const done = list.length - failed.length;
+    if (done) toast(`Claude Code ${upd.data.claudeLatest} installed on ${done} node${done > 1 ? 's' : ''}. Sessions use it after their next restart.`, 'ok', 8000);
+    if (failed.length) toast(`Claude Code update failed on ${failed.join('; ')}`, 'err', 12000);
+    await loadUpdates(true).catch(() => {});
+    upd.onChange?.();
+  };
+  return h('button.btn', { onclick: run, title: `Claude Code ${upd.data.claudeLatest} is out` }, icon('download'), `Update Claude Code (${targets.length})`);
+}
+
 export function agentChip(n) {
   const s = agentStatus(n);
   switch (s.kind) {
