@@ -402,13 +402,33 @@ async function serverUpdate(by) {
 hub.serverUpdate = serverUpdate;
 
 const updates = createUpdates(db, log);
+
+// Claude Code updates run here, not in the browser's request: an npm install can take longer than
+// the reverse proxy keeps a request open. The UI starts them and watches `claude.job` in /updates.
+const claudeJobs = new Map(); // nodeId -> { state: running|done|failed, startedAt, endedAt, version, error }
+api.post('/claude/update', wrap(async (req, res) => {
+  const ids = Array.isArray(req.body?.nodes) ? req.body.nodes.map(String) : [];
+  const started = [];
+  for (const id of ids) {
+    const n = hub.snapshot().find((x) => x.id === id);
+    if (!n || !n.online || claudeJobs.get(id)?.state === 'running') continue;
+    claudeJobs.set(id, { state: 'running', startedAt: Date.now(), from: n.info?.claude?.version || null });
+    started.push(n.name);
+    hub.rpc(id, 'claude.update', {}, 300_000)
+      .then((r) => claudeJobs.set(id, { ...claudeJobs.get(id), state: 'done', endedAt: Date.now(), version: r?.version || null }))
+      .catch((e) => claudeJobs.set(id, { ...claudeJobs.get(id), state: 'failed', endedAt: Date.now(), error: String(e.message || e).split('\n').slice(-3).join(' ') }))
+      .finally(() => { db.event(claudeJobs.get(id).state === 'done' ? 'info' : 'warn', id, `${n.name}: Claude Code ${claudeJobs.get(id).state === 'done' ? `updated to ${claudeJobs.get(id).version || 'latest'}` : `update failed: ${claudeJobs.get(id).error}`}`); });
+  }
+  res.json({ ok: true, started });
+}));
 api.get('/updates', wrap(async (req, res) => {
   const st = await updates.status(req.query.force === '1');
   const nodes = {};
   for (const n of hub.snapshot()) {
     const agent = await updates.behind(n.info?.build, IMAGE_PATHS.agent);
     const cv = n.info?.claude?.version;
-    nodes[n.id] = { agent, claude: { version: cv, latest: st.claudeLatest, outdated: !!(cv && st.claudeLatest && semverLess(cv, st.claudeLatest)) } };
+    const job = claudeJobs.get(n.id);
+    nodes[n.id] = { agent, claude: { version: cv, latest: st.claudeLatest, outdated: !!(cv && st.claudeLatest && semverLess(cv, st.claudeLatest)), job: job && (job.state === 'running' || Date.now() - job.endedAt < 10 * 60_000) ? job : null } };
   }
   res.json({
     latest: st.latest, claudeLatest: st.claudeLatest, checkedAt: st.checkedAt, error: st.error,

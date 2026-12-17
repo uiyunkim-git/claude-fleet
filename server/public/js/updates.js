@@ -38,15 +38,41 @@ export function agentStatus(n) {
 export const nodesBehind = () => store.nodes.filter((n) => n.online && ['behind', 'unknown'].includes(agentStatus(n).kind));
 export const serverBehind = () => upd.data?.server?.state === 'behind';
 
-// Claude Code on every node at once. It is installed in place; running sessions keep the version
-// they started with until they restart, and the agent reinstalls it if an agent update brings an older one.
-export const claudeBehind = () => store.nodes.filter((n) => n.online && upd.data?.nodes?.[n.id]?.claude?.outdated);
-let claudeRun = null; // { names, startedAt }
+// Claude Code on one node or every node at once. The control plane runs the installs (they can
+// outlast a proxied request) and reports each as `claude.job`; this page polls until they finish.
+// Nothing restarts: running sessions keep the version they started with until they next restart,
+// and the agent reinstalls it if an agent update brings an older one.
+const claudeJob = (n) => upd.data?.nodes?.[n.id]?.claude?.job || null;
+const claudeRunning = (n) => claudeJob(n)?.state === 'running';
+export const claudeBehind = () => store.nodes.filter((n) => n.online && upd.data?.nodes?.[n.id]?.claude?.outdated && !claudeRunning(n));
+let claudeWatch = null; // node ids started from this page
+let claudePoll = null;
+function watchClaude(ids) {
+  claudeWatch = new Set([...(claudeWatch || []), ...ids]);
+  if (claudePoll) return;
+  claudePoll = setInterval(async () => {
+    await loadUpdates(true).catch(() => {});
+    const jobs = [...claudeWatch].map((id) => ({ name: store.node(id)?.name || id, j: upd.data?.nodes?.[id]?.claude?.job }));
+    if (jobs.some((x) => x.j?.state === 'running')) return;
+    clearInterval(claudePoll); claudePoll = null; claudeWatch = null;
+    const ok = jobs.filter((x) => x.j?.state === 'done');
+    const bad = jobs.filter((x) => x.j?.state === 'failed');
+    if (ok.length) toast(`Claude Code ${ok[0].j.version || upd.data?.claudeLatest || ''} installed on ${ok.map((x) => x.name).join(', ')}. Sessions use it after their next restart.`, 'ok', 8000);
+    if (bad.length) toast(`Claude Code update failed on ${bad.map((x) => `${x.name}: ${x.j.error}`).join('; ')}`, 'err', 12000);
+  }, 4000);
+}
+export async function startClaudeUpdate(nodes) {
+  const r = await api('/claude/update', { method: 'POST', body: { nodes: nodes.map((n) => n.id) } });
+  watchClaude(nodes.map((n) => n.id));
+  await loadUpdates(true).catch(() => {});
+  return r;
+}
 export function claudeUpdateButton() {
-  if (claudeRun) return h('span.badge.info', h('span.spinner.xs'), `Updating Claude Code on ${claudeRun.names.length}`);
+  const running = store.nodes.filter(claudeRunning);
+  if (running.length) return h('span.badge.info', h('span.spinner.xs'), `Updating Claude Code on ${running.length}`);
   const targets = claudeBehind();
   if (!targets.length) return null;
-  const run = async () => {
+  const run = async (btn) => {
     const list = claudeBehind();
     if (!list.length) return;
     const ok = await confirmDialog({
@@ -55,18 +81,9 @@ export function claudeUpdateButton() {
       confirm: 'Update',
     });
     if (!ok) return;
-    claudeRun = { names: list.map((n) => n.name), startedAt: Date.now() };
-    upd.onChange?.();
-    const res = await Promise.allSettled(list.map((n) => rpc(n.id, 'claude.update')));
-    claudeRun = null;
-    const failed = res.map((r, i) => (r.status === 'rejected' ? `${list[i].name}: ${String(r.reason?.message || r.reason).split('\n')[0]}` : null)).filter(Boolean);
-    const done = list.length - failed.length;
-    if (done) toast(`Claude Code ${upd.data.claudeLatest} installed on ${done} node${done > 1 ? 's' : ''}. Sessions use it after their next restart.`, 'ok', 8000);
-    if (failed.length) toast(`Claude Code update failed on ${failed.join('; ')}`, 'err', 12000);
-    await loadUpdates(true).catch(() => {});
-    upd.onChange?.();
+    await busy(btn, () => startClaudeUpdate(list)).catch(() => {});
   };
-  return h('button.btn', { onclick: run, title: `Claude Code ${upd.data.claudeLatest} is out` }, icon('download'), `Update Claude Code (${targets.length})`);
+  return h('button.btn', { onclick: (e) => run(e.currentTarget), title: `Claude Code ${upd.data.claudeLatest} is out` }, icon('download'), `Update Claude Code (${targets.length})`);
 }
 
 export function agentChip(n) {
@@ -131,7 +148,9 @@ export function agentCard(n) {
     latestRow(latest, s.a, 'the agent', upd.data?.error ? 'GitHub not reachable' : 'Checking…'),
     h('div', h('span.faint', 'Claude Code'), h('span', cl?.version || n.info?.claude?.version || '—',
       cl?.outdated ? h('span.faint', ` · ${cl.latest} available `) : cl?.latest ? h('span.faint', ' · latest') : null,
-      cl?.outdated && h('button.btn.sm', { style: { marginLeft: '6px' }, onclick: (e) => busy(e.currentTarget, () => rpc(n.id, 'claude.update'), 'Claude Code updated. Restart a session to use the new version.') }, 'Update'))));
+      cl?.job?.state === 'running'
+        ? h('span.badge.info', { style: { marginLeft: '6px' } }, h('span.spinner.xs'), 'Updating')
+        : cl?.outdated && h('button.btn.sm', { style: { marginLeft: '6px' }, disabled: !n.online, onclick: (e) => busy(e.currentTarget, () => startClaudeUpdate([n])).catch(() => {}) }, 'Update'))));
 
   let status;
   switch (s.kind) {
