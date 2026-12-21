@@ -5,7 +5,7 @@ FROM tailscale/tailscale:stable AS ts
 
 FROM debian:bookworm-slim
 ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends samba jq ca-certificates procps \
+RUN apt-get update && apt-get install -y --no-install-recommends samba cifs-utils jq ca-certificates procps util-linux \
  && rm -rf /var/lib/apt/lists/* /etc/samba/smb.conf
 COPY --from=ts /usr/local/bin/tailscaled /usr/local/bin/tailscale /usr/local/bin/
 COPY fleet-drive fleet-drive-apply /usr/local/bin/

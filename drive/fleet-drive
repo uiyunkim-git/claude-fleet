@@ -2,11 +2,14 @@
 # claude-fleet drive container entrypoint.
 #   /workspace     the node's workspace (host bind mount), shared as \\<host>\workspace
 #   /srv/fleet     DFS root, shared as \\<host>\fleet: one link per node -> \\<node host>\workspace
+#   /srv/nodes     the same folders as real mounts, shared as \\<host>\nodes, for clients that
+#                  can't follow DFS links (Android file managers): this node's workspace is bind
+#                  mounted, every other node's is mounted over SMB and served through this drive
 #   /drive         persistent: conf.json (from the agent), tailscale state
 # Env: PUID, PGID (owner of the workspace files), TS_HOSTNAME.
 set -u
 D=/drive RUN=/run/fleet-drive
-mkdir -p "$D/tailscale" "$RUN" /srv/fleet /run/tailscale /var/log/samba
+mkdir -p "$D/tailscale" "$RUN" /srv/fleet /srv/nodes /run/tailscale /var/log/samba
 log() { echo "[fleet-drive] $*"; }
 status() { # state message
   local ip="${IP:-}" host="${HOST:-}"
@@ -49,7 +52,8 @@ cat > /etc/samba/smb.conf <<CONF
   # published on the host) and accept tailnet addresses only.
   hosts allow = 100.64.0.0/10 fd7a:115c:a1e0::/48
   hosts deny = 0.0.0.0/0 ::/0
-  server min protocol = SMB3
+  # SMB 2.1 for Android file managers (Samsung My Files); Windows and Linux still get SMB 3.1.1.
+  server min protocol = SMB2_10
   security = user
   passdb backend = tdbsam
   map to guest = never
@@ -81,11 +85,12 @@ cat > /etc/samba/smb.conf <<CONF
   log file = /var/log/samba/smbd.log
   max log size = 1000
 
+# The target of the DFS links; hidden from share lists so clients see "fleet" and "nodes".
 [workspace]
   path = /workspace
   valid users = fleet
   read only = no
-  browseable = yes
+  browseable = no
 
 [fleet]
   path = /srv/fleet
@@ -93,6 +98,18 @@ cat > /etc/samba/smb.conf <<CONF
   valid users = fleet
   read only = yes
   browseable = yes
+
+[nodes]
+  path = /srv/nodes
+  valid users = fleet
+  read only = no
+  browseable = yes
+  # Most folders here are SMB mounts of other nodes: no leases or kernel locks on them.
+  oplocks = no
+  level2 oplocks = no
+  kernel oplocks = no
+  kernel share modes = no
+  posix locking = no
 CONF
 
 apply() {
@@ -109,21 +126,59 @@ apply() {
     case "$name" in */*|.*) continue ;; esac
     ln -sfn "msdfs:${host}\\workspace" "/srv/fleet/$name"
   done <<< "$want"
+  printf 'username=fleet\npassword=%s\n' "$pw" > "$RUN/cifs.cred.tmp" && chmod 600 "$RUN/cifs.cred.tmp" && mv "$RUN/cifs.cred.tmp" "$RUN/cifs.cred"
+  printf '%s\n' "$want" > "$RUN/nodes.want"
+  : > "$RUN/nodes.reset"
   log "applied configuration ($(printf '%s\n' "$want" | grep -c .) links)"
 }
+
+# /srv/nodes: keep one mount per node. Runs in the background (a node that is down makes
+# its mount wait for a timeout) and never twice at once.
+mounted() { mountpoint -q "$1"; }
+unmount() { umount -l "$1" 2>/dev/null; rmdir "$1" 2>/dev/null; rm -f "$RUN/mnt.$(basename "$1")"; }
+sync_nodes() {
+  local want reset=0; want=$(cat "$RUN/nodes.want" 2>/dev/null)
+  [ -e "$RUN/nodes.reset" ] && { reset=1; rm -f "$RUN/nodes.reset"; }
+  for m in /srv/nodes/*; do
+    [ -d "$m" ] || continue
+    local n; n=$(basename "$m")
+    local h; h=$(printf '%s\n' "$want" | awk -F'\t' -v n="$n" '$1==n{print $2}')
+    # Gone, moved, new password, or not answering: unmount (it is mounted again below).
+    if [ -z "$h" ] || [ "$reset" = 1 ] || [ "$(cat "$RUN/mnt.$n" 2>/dev/null)" != "$h" ] \
+       || ! mounted "$m" || ! timeout 10 stat -f "$m" >/dev/null 2>&1; then unmount "$m"; fi
+  done
+  while IFS=$'\t' read -r name host; do
+    [ -n "$name" ] || continue
+    case "$name" in */*|.*) continue ;; esac
+    local m="/srv/nodes/$name"
+    mounted "$m" && continue
+    mkdir -p "$m"
+    if [ "$host" = "${IP:-}" ]; then
+      mount --bind /workspace "$m"
+    else
+      timeout 30 mount -t cifs "//$host/workspace" "$m" \
+        -o "credentials=$RUN/cifs.cred,vers=3.1.1,uid=$PUID,gid=$PGID,file_mode=0664,dir_mode=0775,soft,echo_interval=15,actimeo=1" 2>>/var/log/fleet-drive-mount.log
+    fi
+    if mounted "$m"; then echo "$host" > "$RUN/mnt.$name"; else rmdir "$m" 2>/dev/null; fi
+  done <<< "$want"
+}
+sync_bg() { ( flock -n 9 || exit 0; sync_nodes ) 9>"$RUN/nodes.lock" & }
+
 apply
 LAST=$(stat -c %Y "$D/conf.json")
 
 smbd --foreground --no-process-group </dev/null &
 SMBD=$!
+sync_bg
 status online ""
 
-trap 'kill $SMBD $TSD 2>/dev/null; exit 0' TERM INT
+trap 'for m in /srv/nodes/*; do umount -l "$m" 2>/dev/null; done; kill $SMBD $TSD 2>/dev/null; exit 0' TERM INT
 while sleep 5; do
   kill -0 $TSD 2>/dev/null || { status error "tailscaled exited"; exit 1; }
   kill -0 $SMBD 2>/dev/null || { status error "smbd exited"; exit 1; }
   now=$(stat -c %Y "$D/conf.json")
   if [ "$now" != "$LAST" ]; then LAST=$now; apply; ts_up >/dev/null; fi
+  N=$(( ${N:-0} + 1 )); [ $((N % 6)) = 1 ] && sync_bg   # every 30s
   ip=$(tailscale ip -4 2>/dev/null | head -1)
   [ -n "$ip" ] && IP=$ip
   status online ""

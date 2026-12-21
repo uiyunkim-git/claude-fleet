@@ -324,6 +324,9 @@ function driveInfo() {
     const base = (db.get('canonical_url') || settingsDefaults().public_url || '').replace(/\/$/, '');
     commands = {
       windows: `$p='${password}'; foreach ($h in ${hosts.map((h) => `'${h}'`).join(',')}) { cmdkey /add:$h /user:fleet /pass:$p | Out-Null }; net use W: \\\\${root.drive.ip}\\fleet /persistent:yes`,
+      // Android file managers can't follow DFS links: they open the "nodes" share, which the
+      // drive serves from real mounts of every node.
+      android: { server: root.drive.ip, share: 'nodes', user: 'fleet', password },
       linux: `curl -fsSL ${base}/drive.sh | sudo bash -s -- --root ${root.drive.ip} --password '${password}' --nodes ${ready.map((n) => `${n.name}=${n.drive.ip}`).join(',')}`,
     };
   }

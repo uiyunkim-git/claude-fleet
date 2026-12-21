@@ -61,7 +61,9 @@ RPC allowlist.
 - The drive: the hub's `driveConfig()` (password, Tailscale key, one link per node by Tailscale IP) goes to
   every agent with the config; a drive whose IP changes triggers `broadcastConfig()`. Samba can't bind to
   Tailscale's /32 interface, so it listens everywhere with `hosts allow` set to tailnet ranges. Keep SMB
-  signing negotiable (Windows 11 24H2 requires it). The Unraid kernel's CIFS can't follow DFS links.
+  signing negotiable (Windows 11 24H2 requires it). The Unraid kernel's CIFS can't follow DFS links, and
+  neither can Android file managers: the `nodes` share mounts every node for real (CIFS inside the drive
+  container, hence SYS_ADMIN and no AppArmor) and needs `server min protocol = SMB2_10` for Samsung My Files.
 - Never commit secrets. The repo is public.
 
 ## Releasing

@@ -847,6 +847,16 @@ function driveCard() {
           h('h3.small', { style: { margin: '16px 0 6px' } }, 'Linux'),
           box(d.commands.linux),
           h('p.faint.small', 'Mounts the drive at /mnt/fleet and again at every boot.'),
+          d.commands.android && h('div',
+            h('h3.small', { style: { margin: '16px 0 6px' } }, 'Android'),
+            h('div', ['Server', 'Share', 'User name', 'Password'].map((k, i) => {
+              const v = [d.commands.android.server, d.commands.android.share, d.commands.android.user, d.commands.android.password][i];
+              const b = h('button.btn.sm.ghost.icon', { title: 'Copy', onclick: () => copyText(v, b) }, icon('copy'));
+              return h('div.row', { style: { padding: '4px 0', gap: '8px' } },
+                h('span.faint.small', { style: { width: '84px', flex: 'none' } }, k),
+                h('code.grow', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, i === 3 ? '••••••••' : v), b);
+            })),
+            h('p.faint.small', 'In Samsung My Files: Network storage → Add → Network drive (SMB), with these values. Other file managers take the same as an SMB address: smb://' + d.commands.android.server + '/' + d.commands.android.share + '. If the Tailscale app uses split tunneling, include the file manager. Every node is a folder there; files from other nodes pass through ' + d.root + '.')),
           h('p.faint.small', { style: { marginTop: '12px' } }, 'The computer must be on your tailnet. Files open and save directly on the node they live on; sessions see your changes immediately and you see theirs.')),
       h('div.btn-row', { style: { marginTop: '14px' } },
         h('button.btn.sm.ghost', { onclick: async (e) => {
