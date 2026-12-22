@@ -169,10 +169,11 @@ class Watch:
             if a in self.done or not self.stable(a, self.settle, final):
                 continue
             rel = os.path.relpath(a, self.dir)
-            say("uploading %s" % rel)
-            run.artifact(rel, a, delete=self.delete, wait=True)
+            # Queued: uploads run in the background so logs and images keep flowing; the job's
+            # end waits for all of them (run.finish) before the container is removed.
+            say("queued %s for upload%s" % (rel, " (removed here once uploaded)" if self.delete else ""))
+            run.artifact(rel, a, delete=self.delete, wait=False)
             self.done.add(a)
-            say("uploaded %s%s" % (rel, " and removed it here" if self.delete else ""))
 
     def loop(self):
         while not stop.wait(5):
@@ -240,7 +241,12 @@ def main():
             watch.poll(final=True)
         except Exception as e:
             say("watch: %s" % e)
+    left = run._uploads.unfinished_tasks if run.client else 0
+    if left:
+        say("waiting for %d artifact upload(s) to finish" % left)
     run.finish()
+    if left:
+        say("uploads finished")
     if code != 0:
         run.event(error="exit code %d. Last output:\n%s" % (code, "\n".join(tail)))
     return code
