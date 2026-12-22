@@ -3,9 +3,11 @@
 1. Reads the package key from stdin (one line, from the runner) and decrypts the private
    inputs baked into the image (/opt/fleet/secret.age) into /work/secret, a tmpfs. The key is
    never written anywhere else. FLEET_SECRET_DIR points there.
-2. Runs the job's own command (the image's original ENTRYPOINT + CMD, or + FLEET_ARGS),
-   streaming its stdout and stderr to the run's log (the container itself keeps no logs).
-3. Optionally watches a folder (FLEET_WATCH) for jobs that can't call fleetlog themselves:
+2. Fetches the run's spec from the control plane (args, env, config, watch: none of it is in
+   the container's environment, so the node shows only random ids) and runs the job's own
+   command (the image's ENTRYPOINT + CMD, or + args) with that env and FLEET_CONFIG, streaming
+   its stdout and stderr to the run's log (the container itself keeps no logs).
+3. Optionally watches a folder (spec "watch") for jobs that can't call fleetlog themselves:
    new lines in log files (and metrics parsed from them), new images, finished checkpoints.
 4. On exit (or SIGTERM from a cancel) uploads what is left, reports the last output lines
    when the job failed, and exits with the job's exit code.
@@ -60,10 +62,17 @@ def decrypt_secret():
     say("private inputs decrypted into %s" % dest)
 
 
-def command():
+def fetch_spec():
+    if not run.client:
+        return {}, {}
+    r = run.client.request("GET", "spec")
+    return (r.get("spec") or {}), (r.get("config") or {})
+
+
+def command(spec):
     with open(os.path.join(FLEET, "cmd.json")) as f:
         c = json.load(f)
-    args = json.loads(os.environ.get("FLEET_ARGS") or "null")
+    args = spec.get("args")
     argv = (c.get("entrypoint") or []) + (args if args else (c.get("cmd") or []))
     if not argv:
         raise SystemExit("[fleet] the image has no command (set CMD in its Dockerfile or pass args)")
@@ -189,20 +198,23 @@ def pump(stream):
 
 def main():
     try:
+        spec, config = fetch_spec()
         decrypt_secret()
-        argv, cwd = command()
+        argv, cwd = command(spec)
     except SystemExit as e:
         run.event(error=str(e))
         run.finish()
         return 1
     watch = None
-    spec = json.loads(os.environ.get("FLEET_WATCH") or "null")
-    if spec:
-        watch = Watch(spec)
+    if spec.get("watch"):
+        watch = Watch(spec["watch"])
         os.makedirs(watch.dir, exist_ok=True)
         threading.Thread(target=watch.loop, daemon=True).start()
     say("running %s" % " ".join(argv))
-    proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    env = dict(os.environ)
+    env.update({str(k): str(v) for k, v in (spec.get("env") or {}).items()})
+    env["FLEET_CONFIG"] = json.dumps(config)
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 
     def on_term(sig, frame):
         say("cancelled: stopping the job")

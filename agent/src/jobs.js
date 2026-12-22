@@ -23,26 +23,25 @@ export async function startJob({ id, gpus, run }) {
   const gpuList = (gpus || []).map(Number).filter(Number.isInteger).join(',');
   const image = (await run_('docker', ['inspect', '-f', '{{.Image}}', SELF])).stdout.trim();
   const net = await network();
-  const container = `fj-${crypto.randomBytes(6).toString('hex')}`;
+  const container = `c${crypto.randomBytes(6).toString('hex')}`;
   // The runner (bin/fleet-runner, in this image) streams the package in, runs it and cleans up.
   await run_('docker', ['run', '-d', '--name', container, '--label', `${LABEL}=${id}`,
     '--log-driver', 'none', '--network', net, '--user', '0', '--init',
     '-v', '/var/run/docker.sock:/var/run/docker.sock',
     '-e', `FLEET_RUN_ID=${id}`, '-e', `FLEET_RUN_URL=${run.url}`, '-e', `FLEET_RUN_TOKEN=${run.token}`,
-    '-e', `FLEET_RUN_SPEC=${JSON.stringify(run.spec || {})}`,
     '-e', `FLEET_JOB_GPUS=${gpuList}`, '-e', `FLEET_JOB_NETWORK=${net}`,
     '--entrypoint', '/usr/local/bin/fleet-runner', image], { timeout: 60_000 });
   return { container, network: net };
 }
 
 export async function stopJob({ container }) {
-  if (!/^fj-[0-9a-f]{12}$/.test(String(container))) throw new Error('bad container');
+  if (!/^c[0-9a-f]{12}$/.test(String(container))) throw new Error('bad container');
   await run_('docker', ['stop', '-t', '120', container], { allowFail: true, timeout: 140_000 });
   return { ok: true };
 }
 
 export async function removeJob({ container }) {
-  if (!/^fj-[0-9a-f]{12}$/.test(String(container))) throw new Error('bad container');
+  if (!/^c[0-9a-f]{12}$/.test(String(container))) throw new Error('bad container');
   await run_('docker', ['rm', '-f', container], { allowFail: true });
   return { ok: true };
 }

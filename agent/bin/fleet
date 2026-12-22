@@ -99,7 +99,8 @@ async function pack(a) {
   const o = opts(a, { secret: 1, name: 1, image: 1 });
   if (o.pos.length > 1 || (!o.pos.length && !o.vals.image)) throw new Error('usage: fleet job pack <build dir> [--secret <dir>] [--name <name>]   (or --image <existing image>)');
   const rnd = require('node:crypto').randomBytes(4).toString('hex');
-  const src = `fleetpack-${rnd}:src`, out = `fleetpack-${rnd}:pkg`;
+  // Random tags: the saved image carries its tag to the node that loads it.
+  const src = `p${rnd}:s`, out = `p${rnd}:x`;
   const name = o.vals.name || (o.pos[0] ? require('node:path').basename(require('node:path').resolve(o.pos[0])) : o.vals.image.split(/[/:@]/).filter(Boolean).slice(-2)[0]);
   const ctx = fs.mkdtempSync(path.join(os.tmpdir(), 'fleetpack-'));
   const keyDir = fs.mkdtempSync('/dev/shm/fleetpack-');

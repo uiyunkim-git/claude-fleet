@@ -232,7 +232,9 @@ export class Jobs {
     try {
       const run = this.runs.newToken(r.id);
       this.runs.event(r.id, { text: `placed on ${p.node.name}, GPU ${p.gpus.join(',') || 'none'}` });
-      const res = await this.hub.rpc(p.node.id, 'job.start', { id: r.id, gpus: p.gpus, run: { ...run, spec } }, 120_000);
+      // Only ids and tokens go to the node: names, config and the rest stay here (the runner and the
+      // job fetch them over the tailnet), so nothing on the node says what the run is.
+      const res = await this.hub.rpc(p.node.id, 'job.start', { id: r.id, gpus: p.gpus, run }, 120_000);
       const cur = this.get.get(r.id);
       this._set(r.id, { container: res.container, ...(cur.state === 'starting' ? { state: 'running' } : {}) });
       if (cur.state === 'cancelling') this.hub.rpc(p.node.id, 'job.stop', { id: r.id, container: res.container }, 150_000).catch(() => {});
