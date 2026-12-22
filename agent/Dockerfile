@@ -37,10 +37,17 @@ WORKDIR /opt/fleet/agent
 COPY package.json ./
 RUN npm install --omit=dev && npm cache clean --force
 COPY src ./src
-COPY bin/fleet bin/fleet-session /usr/local/bin/
+# fleet jobs: the runner, and what `fleet job pack` adds to every job image (the entry wrapper,
+# the fleetlog SDK and a static age for the job's private inputs).
+RUN arch=$(dpkg --print-architecture) && mkdir -p /opt/fleet/sdk/bin \
+ && curl -fsSL "https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-linux-${arch}.tar.gz" \
+    | tar -xz -C /opt/fleet/sdk/bin --strip-components=1 age/age age/age-keygen \
+ && ln -sf /opt/fleet/sdk/bin/age /opt/fleet/sdk/bin/age-keygen /usr/local/bin/
+COPY sdk/ /opt/fleet/sdk/
+COPY bin/fleet bin/fleet-session bin/fleet-runner /usr/local/bin/
 COPY rootfs/tmux.conf /etc/fleet/tmux.conf
 COPY rootfs/entrypoint.sh /usr/local/bin/fleet-entrypoint
-RUN chmod +x /usr/local/bin/fleet /usr/local/bin/fleet-session /usr/local/bin/fleet-entrypoint
+RUN chmod +x /usr/local/bin/fleet /usr/local/bin/fleet-session /usr/local/bin/fleet-runner /usr/local/bin/fleet-entrypoint
 
 ARG FLEET_BUILD_SHA=
 ENV FLEET_BUILD_SHA=${FLEET_BUILD_SHA}

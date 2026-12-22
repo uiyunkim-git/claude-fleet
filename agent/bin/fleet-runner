@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Runner for one fleet run, started by the agent as fj-<random> on the host's Docker (agent/src/jobs.js).
+# Env: FLEET_RUN_ID, FLEET_RUN_URL (…/api/run/<id>/), FLEET_RUN_TOKEN, FLEET_JOB_GPUS ("3,4"),
+#      FLEET_JOB_NETWORK (host | container:<tailscale sidecar>), FLEET_RUN_SPEC (JSON from fleet job submit).
+# Streams the package image into Docker (no file), runs it with the key on stdin, a tmpfs /work, no swap
+# and no logs, then removes the container and the image and reports what is left. Nothing stays here.
+set -u
+U=${FLEET_RUN_URL%/}/
+AUTH="Authorization: Bearer ${FLEET_RUN_TOKEN}"
+SPEC=${FLEET_RUN_SPEC:-'{}'}
+GPUS=${FLEET_JOB_GPUS:-}
+NET=${FLEET_JOB_NETWORK:-host}
+C=w$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n')
+IMG=""
+CODE=1
+
+j() { jq -r "$1 // empty" <<<"$SPEC"; }
+api() { curl -fsS --retry 5 --retry-all-errors --max-time 60 -H "$AUTH" "$@"; }
+event() { api -X POST -H 'Content-Type: application/json' --data "$1" "${U}event" >/dev/null 2>&1 || true; }
+say() { api -X POST -H 'Content-Type: text/plain' --data-binary "[runner] $*" "${U}log" >/dev/null 2>&1 || true; }
+
+cleanup() {
+  trap - TERM INT
+  event '{"phase":"cleanup"}'
+  docker rm -f "$C" >/dev/null 2>&1
+  local lc li lv others=0
+  if [ -n "$IMG" ]; then
+    docker rmi "$IMG" >/dev/null 2>&1
+    others=$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$IID" 2>/dev/null | grep -c '^fleet-run/')
+    [ "$others" = 0 ] && docker rmi -f "$IID" >/dev/null 2>&1
+  fi
+  lc=$(docker ps -aq --filter "name=^${C}\$" | wc -l)
+  li=0; [ -n "${IID:-}" ] && [ "$others" = 0 ] && li=$(docker image inspect "$IID" >/dev/null 2>&1 && echo 1 || echo 0)
+  lv=$(docker volume ls -q --filter "label=fleet.run=${FLEET_RUN_ID}" | wc -l)
+  event "$(jq -nc --arg v "containers=$lc images=$li volumes=$lv" '{verify:$v}')"
+  say "cleaned up: containers=$lc images=$li volumes=$lv$([ "$others" != 0 ] && echo " (image still used by $others other run(s) here; the last one removes it)")"
+}
+cancel() {
+  say "cancelled: stopping the job (it gets 60 s to upload what it has)"
+  docker stop -t 60 "$C" >/dev/null 2>&1
+  cleanup
+  exit 143
+}
+trap cancel TERM INT
+
+event '{"phase":"transfer"}'
+say "loading the package image on $(hostname -s 2>/dev/null || echo this node), GPU ${GPUS:-none}"
+t0=$(date +%s)
+LOADED=$(curl -fsS --max-time 7200 -H "$AUTH" "${U}image" | zstd -dc | docker load 2>&1)
+REF=$(sed -n 's/^Loaded image: //p; s/^Loaded image ID: //p' <<<"$LOADED" | tail -1)
+IID=$(docker image inspect -f '{{.Id}}' "$REF" 2>/dev/null)
+if [ -z "$IID" ]; then
+  event "$(jq -nc --arg e "could not load the package image: $(tail -c 500 <<<"$LOADED")" '{error:$e}')"
+  cleanup; exit 1
+fi
+# Runs of one package on one node share the image: each holds its own tag, the last one removes it.
+IMG="fleet-run/${C}:x"
+docker tag "$IID" "$IMG"
+[ "$REF" != "$IID" ] && docker rmi "$REF" >/dev/null 2>&1
+say "image loaded in $(( $(date +%s) - t0 )) s"
+KEY=$(api "${U}key") || { event '{"error":"could not get the package key"}'; cleanup; exit 1; }
+
+args=(--name "$C" --label "fleet.run=${FLEET_RUN_ID}" --network "$NET" --log-driver none
+  --memory "$(j .ram_gb)g" --memory-swap "$(j .ram_gb)g" --shm-size "$(j .shm_gb)g"
+  --tmpfs "/work:rw,exec,size=$(j .tmpfs_gb)g,mode=1777"
+  -e FLEET_RUN_ID -e "FLEET_RUN_URL=$U" -e FLEET_RUN_TOKEN
+  -e "FLEET_CONFIG=$(jq -c '.config // {}' <<<"$SPEC")"
+  -e "FLEET_ARGS=$(jq -c '.args // []' <<<"$SPEC")"
+  -e "FLEET_WATCH=$(jq -c '.watch // null' <<<"$SPEC")")
+if [ -n "$GPUS" ]; then
+  args+=(--gpus "\"device=$GPUS\"" -e "NGPU=$(tr ',' '\n' <<<"$GPUS" | grep -c .)")
+else
+  args+=(-e NGPU=0)
+fi
+while IFS= read -r kv; do [ -n "$kv" ] && args+=(-e "$kv"); done < <(jq -r '(.env // {}) | to_entries[] | "\(.key)=\(.value)"' <<<"$SPEC")
+
+event '{"phase":"run"}'
+printf '%s\n' "$KEY" | docker run -i "${args[@]}" "$IMG" >/dev/null 2>&1 &
+KEY=""
+wait $!
+CODE=$?
+# A run that never got going (bad flags, GPU busy): say why, since nothing else will.
+if [ "$CODE" = 125 ] || [ "$CODE" = 126 ] || [ "$CODE" = 127 ]; then
+  why=$(docker inspect -f '{{.State.Error}}' "$C" 2>/dev/null)
+  event "$(jq -nc --arg e "docker could not start the job (exit $CODE) ${why}" '{error:$e}')"
+fi
+cleanup
+exit "$CODE"

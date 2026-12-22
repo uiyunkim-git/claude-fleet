@@ -9,6 +9,7 @@
 #   FLEET_CANONICAL_URL=https://agent.example.com   (browsers are redirected here)
 #   FLEET_SECURE_COOKIE=1   (when served over HTTPS)
 #   DOCKER_GID=281   (group that owns /var/run/docker.sock: stat -c %g /var/run/docker.sock)
+#   FLEET_RUNS_DIR=/mnt/user/storage/workspace/fleet-runs   (where fleet job results are stored)
 name: claude-fleet-central
 services:
   server:
@@ -24,8 +25,11 @@ services:
       FLEET_SERVER_DIR: ${FLEET_SERVER_DIR:-}
       FLEET_SECURE_COOKIE: ${FLEET_SECURE_COOKIE:-0}
       FLEET_CANONICAL_URL: ${FLEET_CANONICAL_URL:-}
+      FLEET_RUNS_DIR: /runs
     volumes:
       - ./data:/data
+      # fleet job runs: metrics, logs, images, artifacts (e.g. a workspace folder sessions can read)
+      - ${FLEET_RUNS_DIR:-./data/runs}:/runs
       # host Docker, used only to update this control plane from a helper container
       - /var/run/docker.sock:/var/run/docker.sock
     # Workers reach the server on the Tailscale IP through the "tailnet" relay below: Docker

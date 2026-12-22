@@ -303,6 +303,10 @@ export class Hub {
           case 'cancel': return this.jobs.cancel(params.id, by);
           case 'report': return this.jobs.report(params.id, params.report || {});
           case 'nodes': return this.jobs.nodes();
+          case 'pack-begin': return this.runs.packageBegin(params.name, by);
+          case 'pack-finish': return this.runs.packageFinish(params.id, { key: params.key, meta: params.meta });
+          case 'packages': return this.runs.packages();
+          case 'fetch': return { ...this.runs.readToken(this.jobs.show(params.id).id) };
           default: throw new Error(`unknown job action ${params.action}`);
         }
       }

@@ -1,0 +1,3 @@
+#!/bin/sh
+# fleetlog from the shell inside a fleet job: fleetlog log loss=0.3 --step 10, fleetlog image key file.png, ...
+exec python3 /opt/fleet/py/fleetlog.py "$@"

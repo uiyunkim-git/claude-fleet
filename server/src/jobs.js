@@ -1,13 +1,11 @@
-// Jobs: run a container workload on another node's GPUs and leave nothing behind there.
+// Jobs: runs of a package (see runs.js) on another node's GPUs, leaving nothing behind there.
 //
-// A job is submitted (from a session: `fleet job submit`) with what it needs: n GPUs on one
+// A run is submitted (from a session: `fleet job submit`) with what it needs: n GPUs on one
 // node, minimum VRAM per GPU, host RAM, optionally a node. The control plane reserves free
-// GPUs (not reserved by another job, and idle right now), then asks that node's agent to start
-// a runner container on the host's Docker. The runner fetches `<url>/run_job.sh` from the
-// submitter's job server over the tailnet and runs it; everything the job needs (image, data,
-// key) comes from there, and results go back there. Fleet only places, starts, watches and
-// stops it: it never sees the data or the key. The submitter's job server reports progress
-// with `fleet job report` (phase, step, loss, cleanup check, error).
+// GPUs (not reserved by another run, and idle right now), then asks that node's agent to start
+// a runner container on the host's Docker (agent/bin/fleet-runner). The runner streams the
+// package image in, hands the job its key once, runs it with no logs, tmpfs and no swap, and
+// removes everything afterwards; what the job produces comes back here (runs.js).
 //
 // queued → starting → running → done | failed | cancelled   (cancelling while it stops)
 import crypto from 'node:crypto';
@@ -17,11 +15,9 @@ const PHASES = new Set(['transfer', 'run', 'collect', 'cleanup']);
 const FREE_VRAM = 2e9;      // a GPU using less than this...
 const FREE_UTIL = 10;       // ...and below this utilisation counts as idle
 const OFFLINE_FAIL = 10 * 60_000;
-const sha = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 
 export class Jobs {
-  constructor({ db, hub, log = console.log, reportBase = () => '' }) {
-    this.reportBase = reportBase;
+  constructor({ db, hub, log = console.log }) {
     this.db = db;
     this.hub = hub;
     this.log = log;
@@ -49,8 +45,6 @@ export class Jobs {
       );
       CREATE INDEX IF NOT EXISTS jobs_submitted ON jobs(submitted);
     `);
-    // Each job's server reports progress over HTTP with a per-job token (sha256 stored).
-    try { db.raw.exec('ALTER TABLE jobs ADD COLUMN report_token TEXT'); } catch {}
     this.get = db.raw.prepare('SELECT * FROM jobs WHERE id = ?');
     this.active = db.raw.prepare(`SELECT * FROM jobs WHERE state NOT IN ('done','failed','cancelled') ORDER BY submitted`);
     this.offlineSince = new Map();
@@ -80,6 +74,8 @@ export class Jobs {
       want: { gpus: spec.gpus, vram_gb: spec.vram_gb, ram_gb: spec.ram_gb, node: spec.node || null },
       submittedBy: r.submitted_by, submitted: r.submitted, started: r.started, ended: r.ended,
       step: r.step, loss: r.loss, verify: r.verify, error: r.error, exitCode: r.exit_code, updated: r.updated,
+      project: r.project || spec.project || null, package: spec.packageName || null, runDir: r.run_dir || null,
+      config: spec.config || {}, spec: { tmpfs_gb: spec.tmpfs_gb, shm_gb: spec.shm_gb, env: spec.env, args: spec.args, watch: spec.watch },
     };
   }
 
@@ -98,37 +94,43 @@ export class Jobs {
 
   submit(spec, by) {
     const s = spec && typeof spec === 'object' ? spec : {};
-    const url = String(s.url || '');
-    if (!/^https?:\/\/[^\s'"]+$/.test(url)) throw new Error('spec.url must be an http(s) URL (the job server that serves run_job.sh)');
-    const gpus = Number.isInteger(s.gpus) ? s.gpus : Number(s.gpus ?? 1);
-    if (!Number.isInteger(gpus) || gpus < 0 || gpus > 16) throw new Error('spec.gpus must be a whole number from 0 to 16');
-    const vram = Number(s.vram_gb ?? 0), ram = Number(s.ram_gb ?? 0);
-    if (!(vram >= 0) || !(ram >= 0)) throw new Error('spec.vram_gb and spec.ram_gb must be numbers');
+    if (!this.runs) throw new Error('runs are not available');
+    const pkg = this.runs.package(String(s.package || ''));
+    const num = (v, def, name, max) => {
+      const n = v == null || v === '' ? def : Number(v);
+      if (!Number.isFinite(n) || n < 0 || n > max) throw new Error(`spec.${name} must be a number from 0 to ${max}`);
+      return n;
+    };
+    const gpus = num(s.gpus, 1, 'gpus', 16);
+    if (!Number.isInteger(gpus)) throw new Error('spec.gpus must be a whole number');
     if (s.node) {
       const n = this.hub.stmts.nodes.all().find((r) => r.name.toLowerCase() === String(s.node).toLowerCase());
       if (!n) throw new Error(`unknown node "${s.node}"`);
     }
+    const env = {};
+    for (const [k, v] of Object.entries(s.env && typeof s.env === 'object' ? s.env : {})) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || /^FLEET_/.test(k)) throw new Error(`spec.env: bad name ${k}`);
+      env[k] = String(v);
+    }
+    if (s.args != null && !Array.isArray(s.args)) throw new Error('spec.args must be a list of strings');
+    const name = String(s.name || pkg.name || 'run').slice(0, 80);
+    const clean = {
+      package: pkg.id, packageName: pkg.name, project: String(s.project || pkg.name || 'default').slice(0, 60), name,
+      gpus, vram_gb: num(s.vram_gb, 0, 'vram_gb', 1000), ram_gb: num(s.ram_gb, 16, 'ram_gb', 4000),
+      tmpfs_gb: num(s.tmpfs_gb, 16, 'tmpfs_gb', 4000), shm_gb: num(s.shm_gb, 8, 'shm_gb', 1000),
+      node: s.node ? String(s.node) : null, env, args: (s.args || []).map(String),
+      config: s.config && typeof s.config === 'object' ? s.config : {},
+      watch: s.watch && typeof s.watch === 'object' ? s.watch : null,
+    };
     const id = crypto.randomBytes(4).toString('hex');
-    const token = crypto.randomBytes(24).toString('base64url');
-    const name = String(s.name || 'job').slice(0, 80);
-    const clean = { name, url: url.endsWith('/') ? url : `${url}/`, gpus, vram_gb: vram, ram_gb: ram, node: s.node ? String(s.node) : null };
     const now = Date.now();
-    this.db.raw.prepare(`INSERT INTO jobs (id, name, spec, state, submitted_by, submitted, updated, report_token) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)`)
-      .run(id, name, JSON.stringify(clean), by || null, now, now, sha(token));
-    this.db.event('info', null, `job ${id} (${name}) submitted by ${by || '?'}: ${gpus} GPU × ${vram} GB${s.node ? ` on ${s.node}` : ''}`);
+    this.db.raw.prepare(`INSERT INTO jobs (id, name, spec, state, submitted_by, submitted, updated) VALUES (?, ?, ?, 'queued', ?, ?, ?)`)
+      .run(id, name, JSON.stringify(clean), by || null, now, now);
+    this.runs.createRun({ id }, clean);
+    this.db.event('info', null, `run ${id} (${clean.project}/${name}) submitted by ${by || '?'}: ${gpus} GPU × ${clean.vram_gb} GB${s.node ? ` on ${s.node}` : ''}`);
     this._changed();
     this.tick().catch((e) => this.log('jobs tick', e));
-    // The token is shown once, here: the job's server uses it with reportUrl instead of the CLI.
-    return { ...this.view(this.get.get(id)), reportUrl: `${this.reportBase()}/api/job-report/${id}`, reportToken: token };
-  }
-
-  // POST /api/job-report/:id with "Authorization: Bearer <reportToken>".
-  reportWithToken(id, header, body) {
-    const r = this.get.get(String(id));
-    const m = /^Bearer\s+(\S+)$/.exec(header || '');
-    const a = Buffer.from(r?.report_token || ''), b = Buffer.from(m ? sha(m[1]) : '');
-    if (!r || !m || a.length !== b.length || !crypto.timingSafeEqual(a, b)) throw Object.assign(new Error('unknown job or wrong token'), { status: 401 });
-    return this.report(r.id, body || {});
+    return this.view(this.get.get(id));
   }
 
   report(id, p) {
@@ -162,6 +164,7 @@ export class Jobs {
 
   _finish(r, state, fields = {}) {
     this._set(r.id, { state, ended: Date.now(), ...fields });
+    try { this.runs?.event(r.id, { phase: state, ...(fields.error ? { error: fields.error } : {}) }); } catch {}
     const text = `job ${r.id} (${r.name}) ${state}${fields.error || r.error ? `: ${fields.error || r.error}` : ''}`;
     this.db.event(state === 'done' ? 'info' : 'warn', r.node_id, text);
     this.hub.broadcast({ t: 'event', nodeId: r.node_id, level: state === 'done' ? 'info' : 'warn', text, ts: Date.now() });
@@ -227,7 +230,9 @@ export class Jobs {
     this._set(r.id, { state: 'starting', node_id: p.node.id, gpus: JSON.stringify(p.gpus), started: Date.now(), phase: null });
     this.db.event('info', p.node.id, `job ${r.id} (${r.name}) starting on ${p.node.name}, GPU ${p.gpus.join(',') || 'none'}`);
     try {
-      const res = await this.hub.rpc(p.node.id, 'job.start', { id: r.id, url: spec.url, gpus: p.gpus }, 120_000);
+      const run = this.runs.newToken(r.id);
+      this.runs.event(r.id, { text: `placed on ${p.node.name}, GPU ${p.gpus.join(',') || 'none'}` });
+      const res = await this.hub.rpc(p.node.id, 'job.start', { id: r.id, gpus: p.gpus, run: { ...run, spec } }, 120_000);
       const cur = this.get.get(r.id);
       this._set(r.id, { container: res.container, ...(cur.state === 'starting' ? { state: 'running' } : {}) });
       if (cur.state === 'cancelling') this.hub.rpc(p.node.id, 'job.stop', { id: r.id, container: res.container }, 150_000).catch(() => {});

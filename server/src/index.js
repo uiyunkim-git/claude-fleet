@@ -9,6 +9,7 @@ import { openDb } from './db.js';
 import { createAuth, hashPassword, verifyPassword, parseCookies, COOKIE, randomToken, sha256 } from './auth.js';
 import { Hub } from './hub.js';
 import { Jobs } from './jobs.js';
+import { Runs } from './runs.js';
 import { composeUpdate, dockerAvailable } from './docker.js';
 import { createUpdates, semverLess } from './updates.js';
 
@@ -26,9 +27,18 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 const db = openDb(DATA_DIR);
 const auth = createAuth(db);
 const hub = new Hub(db, log);
-const jobs = new Jobs({ db, hub, log, reportBase: () => (db.get('public_url') || '').replace(/\/$/, '') });
+const jobs = new Jobs({ db, hub, log });
 hub.jobs = jobs;
 jobs.onChange(() => hub.broadcast({ t: 'jobs' }));
+// Run storage on this machine (FLEET_RUNS_DIR, e.g. a folder sessions here can read too).
+const runs = new Runs({
+  db, log, root: process.env.FLEET_RUNS_DIR || path.join(DATA_DIR, 'runs'),
+  publicUrl: () => (db.get('public_url') || '').replace(/\/$/, ''),
+  onChange: (id, what) => hub.broadcast({ t: 'run', id, what }),
+});
+jobs.runs = runs;
+hub.runs = runs;
+runs.onEvent = (id, ev) => { try { jobs.report(id, { phase: ev.phase, verify: ev.verify, error: ev.error }); } catch {} };
 
 // ---------- first-run defaults (env only seeds values that are not set yet) ----------
 const seed = (key, env) => { if (process.env[env] && db.get(key) === null) db.set(key, process.env[env]); };
@@ -57,6 +67,9 @@ const app = express();
 app.disable('x-powered-by');
 // Behind Nginx Proxy Manager on a private Docker network: trust its X-Forwarded-* headers.
 app.set('trust proxy', 'loopback, uniquelocal');
+// Runners, job wrappers and fleet job pack/fetch talk to these with their own tokens (runs.js);
+// they take large bodies, so they come before the JSON parser and the canonical-host redirect.
+app.use('/api', runs.runnerRouter());
 app.use(express.json({ limit: '1mb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -81,7 +94,7 @@ app.get('/healthz', (req, res) => res.json({ ok: true, version: VERSION }));
 
 // Browsers use only the canonical URL (e.g. https://agent.example.com through the
 // reverse proxy). Worker traffic is exempt so agents can keep their direct URL.
-const AGENT_PATHS = /^\/(healthz|install\.sh|drive\.sh|api\/agent\/|api\/job-report\/|ws\/agent)/;
+const AGENT_PATHS = /^\/(healthz|install\.sh|drive\.sh|api\/agent\/|ws\/agent)/;
 app.use((req, res, next) => {
   const canonical = db.get('canonical_url');
   if (!canonical || AGENT_PATHS.test(req.path)) return next();
@@ -183,9 +196,6 @@ app.post('/api/agent/enroll', (req, res) => {
 });
 
 // ----- everything below needs a signed-in admin -----
-// A job's own server reports progress here with the token `fleet job submit` returned (see jobs.js).
-app.post('/api/job-report/:id', wrap((req, res) => res.json(jobs.reportWithToken(req.params.id, req.headers.authorization, req.body))));
-
 const api = express.Router();
 api.use(requireAuth);
 
@@ -418,7 +428,8 @@ const updates = createUpdates(db, log);
 // the reverse proxy keeps a request open. The UI starts them and watches `claude.job` in /updates.
 const claudeJobs = new Map(); // nodeId -> { state: running|done|failed, startedAt, endedAt, version, error }
 // jobs (submitted from sessions with `fleet job submit`; see jobs.js)
-api.get('/jobs', (req, res) => res.json({ jobs: jobs.list(200), nodes: jobs.nodes() }));
+api.get('/jobs', (req, res) => res.json({ jobs: jobs.list(500), nodes: jobs.nodes() }));
+api.use(runs.uiRouter());
 api.post('/jobs/:id/cancel', wrap(async (req, res) => res.json(await jobs.cancel(req.params.id, 'web UI'))));
 
 api.post('/claude/update', wrap(async (req, res) => {

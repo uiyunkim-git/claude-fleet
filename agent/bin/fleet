@@ -36,19 +36,208 @@ const usage = `usage:
                                         (every session on the node restarts and resumes; refused
                                         while a job runs here unless --force)
   fleet nodes [--json]                  GPUs on every node: free now, busy, or held by a job
-  fleet job submit <spec.json|-> [--json]   queue a job: {"name", "url", "gpus", "vram_gb", "ram_gb", "node"?};
-                                        prints its id (--json: also reportUrl and reportToken, for
-                                        POST reportUrl with "Authorization: Bearer <token>" and the
-                                        same fields as fleet job report)
-                                        fleet reserves free GPUs on one node and runs <url>run_job.sh
-                                        there in a runner container (env FLEET_JOB_ID, FLEET_JOB_URL,
-                                        FLEET_JOB_GPUS, FLEET_JOB_NETWORK; host Docker; no logs kept)
-  fleet job ls [--json]                 recent jobs
-  fleet job show <id>                   one job as JSON
-  fleet job cancel <id>                 stop it (the runner gets SIGTERM and 120 s to clean up)
-  fleet job report <id> [--phase transfer|run|collect|cleanup] [--step N] [--loss X]
-                        [--verify <text>] [--error <text>]   progress, shown in the web UI
+
+  Jobs (runs on any node's GPUs; results come back to the control plane, shown on its Jobs page):
+  fleet job pack <build dir> [--secret <dir>] [--name <name>]    (or --image <existing image>)
+                                        build the image (it needs python3), add fleet's entry wrapper
+                                        and fleetlog, encrypt <dir> into it with a new key, upload it.
+                                        Prints the package id. Inside the job: FLEET_SECRET_DIR
+  fleet job submit <package> [--gpus N] [--vram GB] [--ram GB] [--tmpfs GB] [--shm GB] [--node N]
+                   [--project P] [--name N] [--env K=V]... [--config k=v]... [--config-json J]
+                   [--watch '{"dir","logs","images","artifacts","metrics","settle"}'] [-- args]
+                                        queue a run (or: fleet job submit <spec.json|->). --ram limits
+                                        memory including the /work tmpfs (no swap); args replace CMD
+  fleet job ls [--json]                 recent runs
+  fleet job show <run>                  one run as JSON
+  fleet job logs <run> [-f]             its output (-f follows until it ends)
+  fleet job fetch <run> [<path>] [--out <dir>]   download artifacts (resumes interrupted downloads)
+  fleet job cancel <run>                stop it; it gets 60 s to upload, then everything is removed
+  fleet job packages                    uploaded packages
   fleet server-update                   update the central control plane (web UI) to the latest image`;
+
+// ---------- fleet job ----------
+const fs = require('node:fs');
+const os = require('node:os');
+const { spawnSync, spawn } = require('node:child_process');
+const SDK = '/opt/fleet/sdk';
+
+const sh = (cmd, args, opts = {}) => {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts });
+  if (r.status !== 0) throw new Error(`${cmd} ${args.slice(0, 3).join(' ')}…: ${(r.stderr || r.stdout || '').trim().split('\n').slice(-5).join('\n')}`);
+  return (r.stdout || '').trim();
+};
+const bash = (script, args, opts = {}) => new Promise((resolve, reject) => {
+  const p = spawn('bash', ['-c', `set -euo pipefail; ${script}`, '_', ...args], { stdio: ['ignore', 'pipe', 'inherit'], ...opts });
+  let out = '';
+  p.stdout.on('data', (d) => (out += d));
+  p.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`exit ${code}`))));
+});
+const gb = (b) => (b == null ? '?' : b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
+const job = (action, params = {}) => call('/job', { action, ...params, from: me || 'shell' }).then((r) => r.result);
+const fmt = (j) => `${j.id}  ${j.state}${j.phase && !['done', 'failed', 'cancelled'].includes(j.state) ? `/${j.phase}` : ''}  ${j.project || '-'}/${j.name}  ${j.node ? `${j.node.name}:${(j.gpus || []).join(',') || '-'}` : '-'}${j.step != null ? `  step ${j.step}` : ''}${j.loss != null ? `  loss ${Number(j.loss).toPrecision(4)}` : ''}${j.error ? `  error: ${j.error.split('\n')[0]}` : ''}`;
+
+function opts(a, spec) {
+  // Flags shared by pack and submit; the rest are positional. "--" ends flags (job args follow).
+  const out = { pos: [], vals: {}, multi: {}, after: null };
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    if (x === '--') { out.after = a.slice(i + 1); break; }
+    const m = /^--([a-z-]+)(?:=(.*))?$/.exec(x);
+    if (!m) { out.pos.push(x); continue; }
+    const k = m[1];
+    if (!(k in spec)) throw new Error(`unknown option --${k}`);
+    if (spec[k] === 'bool') { out.vals[k] = true; continue; }
+    const v = m[2] !== undefined ? m[2] : a[++i];
+    if (v === undefined) throw new Error(`--${k} needs a value`);
+    if (spec[k] === 'multi') (out.multi[k] = out.multi[k] || []).push(v);
+    else out.vals[k] = v;
+  }
+  return out;
+}
+
+async function pack(a) {
+  const o = opts(a, { secret: 1, name: 1, image: 1 });
+  if (o.pos.length > 1 || (!o.pos.length && !o.vals.image)) throw new Error('usage: fleet job pack <build dir> [--secret <dir>] [--name <name>]   (or --image <existing image>)');
+  const rnd = require('node:crypto').randomBytes(4).toString('hex');
+  const src = `fleetpack-${rnd}:src`, out = `fleetpack-${rnd}:pkg`;
+  const name = o.vals.name || (o.pos[0] ? require('node:path').basename(require('node:path').resolve(o.pos[0])) : o.vals.image.split(/[/:@]/).filter(Boolean).slice(-2)[0]);
+  const ctx = fs.mkdtempSync(path.join(os.tmpdir(), 'fleetpack-'));
+  const keyDir = fs.mkdtempSync('/dev/shm/fleetpack-');
+  const made = [];
+  try {
+    if (o.vals.image) { sh('docker', ['tag', o.vals.image, src]); }
+    else {
+      console.error(`building ${o.pos[0]}…`);
+      const b = spawnSync('docker', ['build', '-t', src, o.pos[0]], { stdio: ['ignore', 'inherit', 'inherit'] });
+      if (b.status !== 0) throw new Error('docker build failed');
+    }
+    made.push(src);
+    const cfg = JSON.parse(sh('docker', ['image', 'inspect', '-f', '{{json .Config}}', src]));
+    const py = spawnSync('docker', ['run', '--rm', '--network', 'none', '--entrypoint', 'sh', src, '-c', 'command -v python3'], { encoding: 'utf8' });
+    if (py.status !== 0) throw new Error('the image has no python3; fleet jobs need it (for the entry wrapper and fleetlog)');
+    const f = path.join(ctx, 'fleet');
+    fs.mkdirSync(path.join(f, 'py'), { recursive: true });
+    fs.mkdirSync(path.join(f, 'bin'));
+    fs.copyFileSync(`${SDK}/entry.py`, path.join(f, 'entry.py'));
+    fs.copyFileSync(`${SDK}/fleetlog.py`, path.join(f, 'py', 'fleetlog.py'));
+    for (const b of ['age', 'fleetlog']) { fs.copyFileSync(`${SDK}/bin/${b}`, path.join(f, 'bin', b)); fs.chmodSync(path.join(f, 'bin', b), 0o755); }
+    fs.writeFileSync(path.join(f, 'cmd.json'), JSON.stringify({ entrypoint: cfg.Entrypoint || [], cmd: cfg.Cmd || [], workdir: cfg.WorkingDir || '' }));
+    let key = null;
+    if (o.vals.secret) {
+      if (!fs.statSync(o.vals.secret).isDirectory()) throw new Error('--secret must be a folder');
+      const kf = path.join(keyDir, 'key');
+      sh('age-keygen', ['-o', kf]);
+      key = fs.readFileSync(kf, 'utf8').split('\n').find((l) => l.startsWith('AGE-SECRET-KEY-'));
+      const pub = sh('age-keygen', ['-y', kf]);
+      console.error(`encrypting ${o.vals.secret}…`);
+      await bash('tar -C "$1" -c . | age -r "$2" > "$3"', [o.vals.secret, pub, path.join(f, 'secret.age')]);
+    }
+    fs.writeFileSync(path.join(ctx, 'Dockerfile'), [
+      `FROM ${src}`,
+      'COPY fleet /opt/fleet',
+      'ENV PATH=/opt/fleet/bin:$PATH PYTHONPATH=/opt/fleet/py${PYTHONPATH:+:$PYTHONPATH}',
+      'ENTRYPOINT ["python3", "/opt/fleet/entry.py"]',
+      'CMD []', ''].join('\n'));
+    sh('docker', ['build', '-q', '-t', out, ctx]);
+    made.push(out);
+    const p = await job('pack-begin', { name });
+    console.error(`uploading package ${p.id}…`);
+    const size = await bash('docker save "$1" | zstd -T0 -3 -q | curl -fsS -T - -H "Authorization: Bearer $2" "$3" >/dev/null; echo ok', [out, p.uploadToken, p.uploadUrl]);
+    if (size !== 'ok') throw new Error('upload failed');
+    const r = await job('pack-finish', { id: p.id, key, meta: { source: o.vals.image || path.resolve(o.pos[0]), entrypoint: cfg.Entrypoint, cmd: cfg.Cmd, secret: !!key, by: me } });
+    console.log(`${r.id}  ${r.name}  ${gb(r.size)}${key ? '  (private inputs encrypted)' : ''}`);
+  } finally {
+    for (const i of made) spawnSync('docker', ['rmi', '-f', i], { stdio: 'ignore' });
+    fs.rmSync(ctx, { recursive: true, force: true });
+    fs.rmSync(keyDir, { recursive: true, force: true });
+  }
+}
+
+async function submit(a) {
+  const o = opts(a, { gpus: 1, vram: 1, ram: 1, tmpfs: 1, shm: 1, node: 1, project: 1, name: 1, env: 'multi', config: 'multi', 'config-json': 1, watch: 1, json: 'bool' });
+  let spec;
+  if (o.pos.length === 1 && (o.pos[0] === '-' || /\.json$/.test(o.pos[0]))) spec = JSON.parse(fs.readFileSync(o.pos[0] === '-' ? 0 : o.pos[0], 'utf8'));
+  else if (o.pos.length === 1) spec = { package: o.pos[0] };
+  else throw new Error('usage: fleet job submit <package> [options] [-- args]   or   fleet job submit <spec.json|->');
+  const num = (k, f) => (o.vals[k] != null ? (spec[f] = Number(o.vals[k])) : null);
+  num('gpus', 'gpus'); num('vram', 'vram_gb'); num('ram', 'ram_gb'); num('tmpfs', 'tmpfs_gb'); num('shm', 'shm_gb');
+  for (const k of ['node', 'project', 'name']) if (o.vals[k]) spec[k] = o.vals[k];
+  if (o.multi.env) { spec.env = spec.env || {}; for (const kv of o.multi.env) { const [k, ...v] = kv.split('='); spec.env[k] = v.join('='); } }
+  if (o.vals['config-json']) spec.config = { ...(spec.config || {}), ...JSON.parse(o.vals['config-json']) };
+  if (o.multi.config) {
+    spec.config = spec.config || {};
+    for (const kv of o.multi.config) { const [k, ...v] = kv.split('='); const s = v.join('='); spec.config[k] = /^-?[\d.]+(e[-+]?\d+)?$/i.test(s) ? Number(s) : s; }
+  }
+  if (o.vals.watch) spec.watch = JSON.parse(o.vals.watch);
+  if (o.after) spec.args = o.after;
+  const j = await job('submit', { spec });
+  console.log(o.vals.json ? JSON.stringify(j, null, 2) : `${j.id}  ${j.project}/${j.name}  queued  (folder ${j.runDir})`);
+}
+
+async function fetchCmd(a) {
+  const o = opts(a, { o: 1, out: 1 });
+  const [id, want] = o.pos;
+  if (!id) throw new Error('usage: fleet job fetch <run> [<artifact path or prefix>] [--out <dir>]');
+  const t = await job('fetch', { id });
+  const get = (rel) => fetch(t.base + rel, { headers: { authorization: `Bearer ${t.token}` } });
+  const list = await (await get('list')).json();
+  const files = list.artifacts.filter((f) => !f.uploading && (!want || f.path === want || f.path.startsWith(want.replace(/\/?$/, '/'))));
+  if (!files.length) throw new Error(want ? `no artifact ${want} in run ${id} (have: ${list.artifacts.map((f) => f.path).slice(0, 20).join(', ') || 'none'})` : `run ${id} has no artifacts yet`);
+  const dir = o.vals.out || o.vals.o || path.join(process.cwd(), `run-${list.run.id}`);
+  for (const f of files) {
+    const dest = path.join(dir, ...f.path.split('/'));
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    let have = 0; try { have = fs.statSync(dest).size; } catch {}
+    if (have === f.size) { console.log(`have  ${f.path}`); continue; }
+    // curl resumes an interrupted download (-C -).
+    const r = spawnSync('curl', ['-fsS', '-C', '-', '--retry', '10', '--retry-all-errors', '-H', `Authorization: Bearer ${t.token}`, '-o', dest, `${t.base}artifacts/${f.path.split('/').map(encodeURIComponent).join('/')}`], { stdio: 'inherit' });
+    if (r.status !== 0) throw new Error(`download of ${f.path} failed`);
+    console.log(`got   ${f.path}  ${gb(f.size)}`);
+  }
+  console.log(`in ${dir}`);
+}
+
+async function logsCmd(a) {
+  const follow = a.includes('-f') || a.includes('--follow');
+  const id = a.find((x) => !x.startsWith('-'));
+  if (!id) throw new Error('usage: fleet job logs <run> [-f]');
+  const t = await job('fetch', { id });
+  const get = (q) => fetch(`${t.base}log${q}`, { headers: { authorization: `Bearer ${t.token}` } }).then((r) => r.json());
+  let r = await get('');
+  process.stdout.write(r.text);
+  let next = r.next;
+  while (follow) {
+    await new Promise((res) => setTimeout(res, 2000));
+    r = await get(`?offset=${next}`);
+    process.stdout.write(r.text);
+    next = r.next;
+    if (!r.text) {
+      const s = await job('show', { id });
+      if (['done', 'failed', 'cancelled'].includes(s.state)) { console.error(`[${s.state}]`); break; }
+    }
+  }
+}
+
+async function jobCmd(sub, a) {
+  if (sub === 'pack') return pack(a);
+  if (sub === 'submit') return submit(a);
+  if (sub === 'fetch') return fetchCmd(a);
+  if (sub === 'logs') return logsCmd(a);
+  if (sub === 'packages') {
+    for (const p of await job('packages')) console.log(`${p.id}  ${p.name}  ${p.state}  ${gb(p.size)}${p.secret ? '  private inputs' : ''}  ${new Date(p.created).toISOString().slice(0, 16)}`);
+    return;
+  }
+  if (sub === 'ls') {
+    const r = await job('list');
+    if (a.includes('--json')) return console.log(JSON.stringify(r, null, 2));
+    for (const j of r) console.log(fmt(j));
+    return;
+  }
+  if (sub === 'show' && a.length === 1) return console.log(JSON.stringify(await job('show', { id: a[0] }), null, 2));
+  if (sub === 'cancel' && a.length === 1) return console.log(fmt(await job('cancel', { id: a[0] })));
+  console.error(usage);
+  process.exit(2);
+}
 
 (async () => {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -99,32 +288,7 @@ const usage = `usage:
         for (const g of n.gpus) console.log(`  ${g.index}  ${g.name.replace(/^NVIDIA /, '')}  ${gb(g.memUsed)}/${gb(g.memTotal)}  ${g.util ?? '?'}%  ${g.job ? `job ${g.job}` : g.free ? 'free' : 'busy'}`);
       }
     } else if (cmd === 'job') {
-      const [sub, ...a] = rest;
-      const fmt = (j) => `${j.id}  ${j.state}${j.phase ? `/${j.phase}` : ''}  ${j.name}  ${j.node ? `${j.node.name}:${(j.gpus || []).join(',')}` : '-'}${j.step != null ? `  step ${j.step}` : ''}${j.loss != null ? `  loss ${j.loss}` : ''}${j.error ? `  error: ${j.error}` : ''}`;
-      if (sub === 'submit') {
-        const asJson = a.includes('--json');
-        if (asJson) a.splice(a.indexOf('--json'), 1);
-        if (a.length !== 1) { console.error(usage); process.exit(2); }
-        const text = a[0] === '-' ? require('node:fs').readFileSync(0, 'utf8') : require('node:fs').readFileSync(a[0], 'utf8');
-        const j = (await call('/job', { action: 'submit', spec: JSON.parse(text), from: me || 'shell' })).result;
-        console.log(asJson ? JSON.stringify({ id: j.id, reportUrl: j.reportUrl, reportToken: j.reportToken }) : j.id);
-      } else if (sub === 'ls') {
-        const r = (await call('/job', { action: 'list', from: me || 'shell' })).result;
-        if (a.includes('--json')) console.log(JSON.stringify(r, null, 2));
-        else for (const j of r) console.log(fmt(j));
-      } else if (sub === 'show' && a.length === 1) {
-        console.log(JSON.stringify((await call('/job', { action: 'show', id: a[0], from: me || 'shell' })).result, null, 2));
-      } else if (sub === 'cancel' && a.length === 1) {
-        console.log(fmt((await call('/job', { action: 'cancel', id: a[0], from: me || 'shell' })).result));
-      } else if (sub === 'report' && a.length >= 1) {
-        const report = {};
-        for (let i = 1; i < a.length; i++) {
-          const k = a[i].replace(/^--/, '');
-          if (!['phase', 'step', 'loss', 'verify', 'error'].includes(k) || a[i + 1] === undefined) throw new Error(`bad option ${a[i]}`);
-          report[k] = a[++i];
-        }
-        await call('/job', { action: 'report', id: a[0], report, from: me || 'shell' });
-      } else { console.error(usage); process.exit(2); }
+      await jobCmd(rest[0], rest.slice(1));
     } else if (cmd === 'update') {
       const r = await call('/update', { force: rest.includes('--force') });
       console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);

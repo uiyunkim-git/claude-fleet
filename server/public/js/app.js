@@ -1,6 +1,7 @@
 import { h, mount, icon, api, toast } from './lib.js';
 import { store, subscribe, connect, disconnect } from './store.js';
 import * as V from './views.js';
+import * as R from './runs.js';
 import { upd, loadUpdates, onConnectionChange, nodesBehind, serverBehind } from './updates.js';
 
 const app = document.getElementById('app');
@@ -13,6 +14,8 @@ const routes = [
   [/^\/s\/([^/]+)\/([^/]+)$/, (m) => V.sessionView(m[1], decodeURIComponent(m[2]))],
   [/^\/nodes$/, () => V.nodes()],
   [/^\/jobs$/, () => V.jobs()],
+  [/^\/jobs\/p\/(.+)$/, (m) => R.projectView(decodeURIComponent(m[1]))],
+  [/^\/jobs\/([0-9a-f]{8})$/, (m) => R.runView(m[1])],
   [/^\/n\/([^/]+)$/, (m) => V.nodeView(m[1])],
   [/^\/n\/([^/]+)\/login$/, (m) => V.loginView(m[1])],
   [/^\/n\/([^/]+)\/(shell|login-term)$/, (m) => V.auxTerminal(m[1], m[2] === 'login-term' ? 'login' : m[2])],
