@@ -217,7 +217,9 @@ export class Jobs {
       // RAM: what is free now, minus what runs that are still loading will take.
       const loading = this.active.all().filter((j) => j.node_id === n.id && (j.state === 'starting' || (j.state === 'running' && (!j.phase || j.phase === 'transfer'))));
       const pending = loading.reduce((a, j) => a + (JSON.parse(j.spec).ram_gb || 0), 0);
-      if (spec.ram_gb && (m.mem?.total || 0) - (m.mem?.used || 0) - pending * 1e9 < spec.ram_gb * 1e9) continue;
+      // Keep headroom for the host itself (no swap: a host that runs out of memory can hang outright).
+      const headroom = Math.max(16e9, 0.08 * (m.mem?.total || 0));
+      if (spec.ram_gb && (m.mem?.total || 0) - (m.mem?.used || 0) - pending * 1e9 - headroom < spec.ram_gb * 1e9) continue;
       // A run of the same package still loading its image here: wait for it, then reuse that image.
       if (spec.package && loading.some((j) => JSON.parse(j.spec).package === spec.package)) continue;
       const free = this._free(n.id, spec.vram_gb || 0);
