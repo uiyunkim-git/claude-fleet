@@ -31,6 +31,20 @@ const bearer = (req) => /^Bearer\s+(\S+)$/.exec(req.headers.authorization || '')
 const slug = (s, def) => (String(s || '').trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[-.]+|-+$/g, '').slice(0, 60) || def);
 
 // A path inside a run folder: relative, no "..", no hidden first segment.
+// Watched sample folders are often laid out samples/step_00000500/000.png: the step is the
+// numbered folder, not the file. Images whose key has such a folder get that step and lose it from
+// the key, so every image of one step shows together. (entry.py does the same for new packages;
+// this also fixes runs packed before.)
+const STEP_DIR = /^(?:step|global_step|iter|it|epoch|ckpt|checkpoint)?[_-]?(\d+)$/i;
+function mediaStep(m) {
+  const parts = String(m.key || '').split('/');
+  const i = parts.findLastIndex((p) => STEP_DIR.test(p));
+  if (i < 0) return m;
+  const step = Number(STEP_DIR.exec(parts[i])[1]);
+  parts.splice(i, 1);
+  return { ...m, key: parts.join('/') || 'images', step };
+}
+
 function safeRel(p) {
   const parts = String(p || '').replace(/\\/g, '/').split('/').filter((x) => x && x !== '.');
   if (!parts.length || parts.some((x) => x === '..' || x.length > 200)) throw Object.assign(new Error('bad path'), { status: 400 });
@@ -456,7 +470,7 @@ export class Runs {
     r.get('/runs/:id', w((req, res) => res.json({
       ...this.detail(req.params.id),
       events: this.readJsonl(req.params.id, 'events.jsonl'),
-      media: this.readJsonl(req.params.id, 'media.jsonl'),
+      media: this.readJsonl(req.params.id, 'media.jsonl').map(mediaStep),
       artifacts: this.artifacts(req.params.id),
     })));
     // ?ids=a,b&keys=loss,lr → { a: { loss: [[step, v, t]] }, ... }

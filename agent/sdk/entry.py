@@ -80,6 +80,9 @@ def command(spec):
 
 
 # ---------- folder watch ----------
+STEP_DIR = re.compile(r"^(?:step|global_step|iter|it|epoch|ckpt|checkpoint)?[_-]?(\d+)$", re.I)
+
+
 def last_int(name):
     m = re.findall(r"\d+", os.path.basename(name))
     return int(m[-1]) if m else None
@@ -162,8 +165,15 @@ class Watch:
         for f in self.match(self.images):
             if f in self.done or not os.path.isfile(f) or not self.stable(f, 3, final):
                 continue
-            key = os.path.relpath(os.path.dirname(f), self.dir) or "images"
-            run.image(key if key != "." else "images", f, step=last_int(f), caption=os.path.basename(f))
+            # samples/step_00000500/000.png: the numbered folder is the step, the rest of the path the key.
+            parts = [p for p in os.path.relpath(os.path.dirname(f), self.dir).split(os.sep) if p and p != "."]
+            nums = [i for i, p in enumerate(parts) if STEP_DIR.match(p)]
+            if nums:
+                step = int(STEP_DIR.match(parts[nums[-1]]).group(1))
+                del parts[nums[-1]]
+            else:
+                step = last_int(f)
+            run.image("/".join(parts) or "images", f, step=step, caption=os.path.basename(f))
             self.done.add(f)
         for a in self.match(self.artifacts):
             if a in self.done or not self.stable(a, self.settle, final):
