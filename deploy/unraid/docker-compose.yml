@@ -28,14 +28,28 @@ services:
       - ./data:/data
       # host Docker, used only to update this control plane from a helper container
       - /var/run/docker.sock:/var/run/docker.sock
+    # Workers reach the server on the Tailscale IP through the "tailnet" relay below: Docker
+    # can't publish a port on an address that doesn't exist yet, and at boot Docker starts
+    # before Tailscale, which left the server stopped after a reboot.
     ports:
-      - "${TAILSCALE_IP}:7800:7800"
       - "127.0.0.1:7800:7800"
     networks: [default, proxy]
     restart: unless-stopped
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
+  # Listens on the Tailscale IP and forwards to the server. Until Tailscale has the address
+  # socat can't bind and exits; Docker restarts it until it can.
+  tailnet:
+    image: alpine/socat:latest
+    container_name: claude-fleet-tailnet
+    network_mode: host
+    command: TCP-LISTEN:7800,bind=${TAILSCALE_IP},fork,reuseaddr TCP:127.0.0.1:7800
+    restart: always
+    depends_on: [server]
+    logging:
+      driver: json-file
+      options: { max-size: "1m", max-file: "2" }
 networks:
   proxy:
     name: ${PROXY_NETWORK:-proxy}
