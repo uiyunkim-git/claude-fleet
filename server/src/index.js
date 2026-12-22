@@ -515,6 +515,9 @@ app.get(/^\/(?!api|ws|vendor).*/, (req, res) => res.sendFile(path.join(ROOT, 'pu
 
 // ---------- websockets ----------
 const server = http.createServer(app);
+// Package uploads are tens of GB in one request: Node's default 5 min requestTimeout answered 408.
+// Headers still have to arrive in time (headersTimeout); a body may take as long as it needs.
+server.requestTimeout = 0;
 const wssUi = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
 const wssAgent = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, perMessageDeflate: true });
 
