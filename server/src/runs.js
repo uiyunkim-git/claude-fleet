@@ -289,7 +289,13 @@ export class Runs {
       const p = this.db.raw.prepare('SELECT secret_key FROM packages WHERE id = ?').get(req.run.package_id);
       res.type('text/plain').send(p?.secret_key ? `${p.secret_key}\n` : '\n');
     }));
-    r.get('/run/:id/spec', auth, w((req, res) => res.json(this.runJson(req.run.id))));
+    r.get('/run/:id/spec', auth, w((req, res) => {
+      // imageId lets a runner reuse the package image when another run on the node already loaded it.
+      const pkg = this.db.raw.prepare('SELECT p.meta FROM packages p JOIN jobs j ON j.package_id = p.id WHERE j.id = ?').get(req.run.id);
+      let imageId = null;
+      try { imageId = JSON.parse(pkg?.meta || '{}').imageId || null; } catch {}
+      res.json({ ...this.runJson(req.run.id), imageId });
+    }));
     r.post('/run/:id/config', auth, express.json({ limit: '1mb' }), w((req, res) => {
       const cur = this.runJson(req.run.id);
       const patch = { config: { ...(cur.config || {}), ...(req.body?.config || {}) } };

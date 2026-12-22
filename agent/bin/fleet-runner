@@ -43,13 +43,22 @@ cancel() {
 }
 trap cancel TERM INT
 
-SPEC=$(api "${U}spec" | jq -c '.spec // {}') || { echo "cannot reach the control plane" >&2; exit 1; }
+RUNJSON=$(api "${U}spec") || { echo "cannot reach the control plane" >&2; exit 1; }
+SPEC=$(jq -c '.spec // {}' <<<"$RUNJSON")
+WANT=$(jq -r '.imageId // empty' <<<"$RUNJSON")
 event '{"phase":"transfer"}'
-say "loading the package image on $(hostname -s 2>/dev/null || echo this node), GPU ${GPUS:-none}"
 t0=$(date +%s)
-LOADED=$(curl -fsS --max-time 7200 -H "$AUTH" "${U}image" | zstd -dc | docker load 2>&1)
-REF=$(sed -n 's/^Loaded image: //p; s/^Loaded image ID: //p' <<<"$LOADED" | tail -1)
-IID=$(docker image inspect -f '{{.Id}}' "$REF" 2>/dev/null)
+IID="" REF=""
+# Another run of this package on this node already loaded the image: tag it and skip the transfer.
+if [ -n "$WANT" ] && docker image inspect "$WANT" >/dev/null 2>&1 && docker tag "$WANT" "${C}:x" 2>/dev/null; then
+  IID=$WANT REF=$IID
+  say "reusing the package image another run already loaded here, GPU ${GPUS:-none}"
+else
+  say "loading the package image, GPU ${GPUS:-none}"
+  LOADED=$(curl -fsS --max-time 7200 -H "$AUTH" "${U}image" | zstd -dc | docker load 2>&1)
+  REF=$(sed -n 's/^Loaded image: //p; s/^Loaded image ID: //p' <<<"$LOADED" | tail -1)
+  IID=$(docker image inspect -f '{{.Id}}' "$REF" 2>/dev/null)
+fi
 if [ -z "$IID" ]; then
   event "$(jq -nc --arg e "could not load the package image: $(tail -c 500 <<<"$LOADED")" '{error:$e}')"
   cleanup; exit 1
@@ -57,7 +66,7 @@ fi
 # Runs of one package on one node share the image: each holds its own tag, the last one removes it.
 IMG="${C}:x"
 docker tag "$IID" "$IMG"
-[ "$REF" != "$IID" ] && docker rmi "$REF" >/dev/null 2>&1
+[ "$REF" != "$IID" ] && [ "$REF" != "$IMG" ] && docker rmi "$REF" >/dev/null 2>&1
 say "image loaded in $(( $(date +%s) - t0 )) s"
 KEY=$(api "${U}key") || { event '{"error":"could not get the package key"}'; cleanup; exit 1; }
 

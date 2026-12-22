@@ -145,7 +145,7 @@ async function pack(a) {
     console.error(`uploading package ${p.id}…`);
     const size = await bash('docker save "$1" | zstd -T0 -3 -q | curl -fsS -T - -H "Authorization: Bearer $2" "$3" >/dev/null; echo ok', [out, p.uploadToken, p.uploadUrl]);
     if (size !== 'ok') throw new Error('upload failed');
-    const r = await job('pack-finish', { id: p.id, key, meta: { source: o.vals.image || path.resolve(o.pos[0]), entrypoint: cfg.Entrypoint, cmd: cfg.Cmd, secret: !!key, by: me } });
+    const r = await job('pack-finish', { id: p.id, key, meta: { imageId: sh('docker', ['image', 'inspect', '-f', '{{.Id}}', out]).trim(), source: o.vals.image || path.resolve(o.pos[0]), entrypoint: cfg.Entrypoint, cmd: cfg.Cmd, secret: !!key, by: me } });
     console.log(`${r.id}  ${r.name}  ${gb(r.size)}${key ? '  (private inputs encrypted)' : ''}`);
   } finally {
     for (const i of made) spawnSync('docker', ['rmi', '-f', i], { stdio: 'ignore' });

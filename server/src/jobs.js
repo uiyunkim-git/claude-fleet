@@ -214,7 +214,12 @@ export class Jobs {
       if (u && (u.phase === 'downloading' || u.phase === 'restarting')) continue;
       const m = this.hub.metrics.get(n.id);
       if (!m) continue;
-      if (spec.ram_gb && (m.mem?.total || 0) - (m.mem?.used || 0) < spec.ram_gb * 1e9) continue;
+      // RAM: what is free now, minus what runs that are still loading will take.
+      const loading = this.active.all().filter((j) => j.node_id === n.id && (j.state === 'starting' || (j.state === 'running' && (!j.phase || j.phase === 'transfer'))));
+      const pending = loading.reduce((a, j) => a + (JSON.parse(j.spec).ram_gb || 0), 0);
+      if (spec.ram_gb && (m.mem?.total || 0) - (m.mem?.used || 0) - pending * 1e9 < spec.ram_gb * 1e9) continue;
+      // A run of the same package still loading its image here: wait for it, then reuse that image.
+      if (spec.package && loading.some((j) => JSON.parse(j.spec).package === spec.package)) continue;
       const free = this._free(n.id, spec.vram_gb || 0);
       if (free.length < spec.gpus) continue;
       // Best fit: the node with the fewest spare GPUs left, so big free nodes stay free.
