@@ -287,7 +287,7 @@ async function jobCmd(sub, a) {
       if (rest.includes('--json')) return console.log(JSON.stringify(r, null, 2));
       const gb = (b) => (b == null ? '?' : `${Math.round(b / 1e9)}G`);
       for (const n of r) {
-        console.log(`${n.name}${n.online ? '' : ' (offline)'}  RAM free ${gb(n.ram?.free)}/${gb(n.ram?.total)}  disk free ${gb(n.disk?.free)}`);
+        console.log(`${n.name}${n.online ? '' : ' (offline)'}${n.jobs === false ? ' (no jobs: its agent needs an update)' : ''}  RAM free ${gb(n.ram?.free)}/${gb(n.ram?.total)}  disk free ${gb(n.disk?.free)}`);
         for (const g of n.gpus) console.log(`  ${g.index}  ${g.name.replace(/^NVIDIA /, '')}  ${gb(g.memUsed)}/${gb(g.memTotal)}  ${g.util ?? '?'}%  ${g.job ? `job ${g.job}` : g.free ? 'free' : 'busy'}`);
       }
     } else if (cmd === 'job') {

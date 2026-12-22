@@ -106,6 +106,7 @@ async function hostInfo() {
     workspace: process.env.FLEET_HOST_WORKSPACE || WORKSPACE,
     tailscaleIp: tailscaleIp(),
     network: process.env.FLEET_NETWORK_MODE || null,
+    jobs: 1, // runs fleet jobs (bin/fleet-runner, run URLs as paths); the server places jobs only here
     claude: await claudeInfo(),
     drive: drive.status,
   };

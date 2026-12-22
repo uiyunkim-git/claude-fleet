@@ -16,6 +16,15 @@ const FREE_VRAM = 2e9;      // a GPU using less than this...
 const FREE_UTIL = 10;       // ...and below this utilisation counts as idle
 const OFFLINE_FAIL = 10 * 60_000;
 
+// Whether a node's agent can run jobs: it says so (info.jobs), or it is one of the builds from
+// before that field that already could (run URLs as paths, from 2d654d1).
+const JOB_BUILDS = ['2d654d1', 'f8aaef3', '54ae99b', 'e89caa5', 'f77833a', 'c00240f', '6505a2d'];
+export function runsJobs(node) {
+  let info = {};
+  try { info = typeof node.info === 'string' ? JSON.parse(node.info || '{}') : node.info || {}; } catch {}
+  return (info.jobs || 0) >= 1 || JOB_BUILDS.some((b) => String(info.build || '').startsWith(b));
+}
+
 export class Jobs {
   constructor({ db, hub, log = console.log }) {
     this.db = db;
@@ -106,6 +115,7 @@ export class Jobs {
     if (s.node) {
       const n = this.hub.stmts.nodes.all().find((r) => r.name.toLowerCase() === String(s.node).toLowerCase());
       if (!n) throw new Error(`unknown node "${s.node}"`);
+      if (!runsJobs(n)) throw new Error(`${n.name}'s agent is too old to run jobs: update it first (node page → Update agent)`);
     }
     const env = {};
     for (const [k, v] of Object.entries(s.env && typeof s.env === 'object' ? s.env : {})) {
@@ -208,7 +218,7 @@ export class Jobs {
   _place(spec) {
     let best = null;
     for (const n of this.hub.stmts.nodes.all()) {
-      if (!this.hub.agents.has(n.id)) continue;
+      if (!this.hub.agents.has(n.id) || !runsJobs(n)) continue;
       if (spec.node && n.name.toLowerCase() !== spec.node.toLowerCase()) continue;
       const u = this.hub.updating.get(n.id);
       if (u && (u.phase === 'downloading' || u.phase === 'restarting')) continue;
@@ -278,6 +288,7 @@ export class Jobs {
       return {
         name: n.name,
         online: this.hub.agents.has(n.id),
+        jobs: runsJobs(n),
         ram: m?.mem ? { total: m.mem.total, free: m.mem.total - m.mem.used } : null,
         disk: m?.disk ? { total: m.disk.total, free: m.disk.total - m.disk.used } : null,
         gpus: (m?.gpus || []).map((g) => ({
