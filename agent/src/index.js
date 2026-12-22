@@ -245,7 +245,12 @@ const handlers = {
   'claude.status': async () => { const c = await claudeInfo(); send({ t: 'info', info: { claude: c } }); return c; },
   'claude.logout': async () => { await run('claude', ['auth', 'logout'], { allowFail: true }); return refreshInfo(); },
   'claude.update': async () => {
-    const r = await run('sudo', ['-n', 'npm', 'install', '-g', '@anthropic-ai/claude-code@latest'], { allowFail: true, timeout: 280_000 });
+    // The native package download is sometimes cut off ("not found in full"): try twice.
+    let r;
+    for (let i = 0; i < 2; i++) {
+      r = await run('sudo', ['-n', 'npm', 'install', '-g', '@anthropic-ai/claude-code@latest'], { allowFail: true, timeout: 140_000 });
+      if (r.code === 0) break;
+    }
     const info = await refreshInfo();
     if (r.code !== 0) throw new Error(r.stderr.split('\n').slice(-5).join('\n'));
     const version = info?.claude?.version || (await claudeInfo()).version;
