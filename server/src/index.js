@@ -72,7 +72,8 @@ const requireAuth = (req, res, next) => {
   if (req.method !== 'GET' && req.headers['x-fleet'] !== '1') return res.status(403).json({ error: 'missing x-fleet header' });
   next();
 };
-const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => {
+// .then() so an error thrown synchronously also becomes a JSON reply, not Express's HTML page.
+const wrap = (fn) => (req, res) => Promise.resolve().then(() => fn(req, res)).catch((e) => {
   res.status(e.status || 500).json({ error: e.message });
 });
 
