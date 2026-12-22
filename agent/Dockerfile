@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl wget gnupg git git-lfs openssh-client sudo tmux gosu jq less vim nano \
       htop nvtop procps psmisc lsof iproute2 iputils-ping dnsutils netcat-openbsd \
       build-essential pkg-config cmake python3 python3-pip python3-venv python3-dev \
-      unzip zip xz-utils bzip2 rsync tzdata ripgrep fd-find tree file bash-completion man-db sqlite3 \
+      unzip zip xz-utils zstd bzip2 rsync tzdata ripgrep fd-find tree file bash-completion man-db sqlite3 \
  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
  && install -m 0755 -d /etc/apt/keyrings \

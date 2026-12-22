@@ -8,6 +8,7 @@ import { WebSocketServer } from 'ws';
 import { openDb } from './db.js';
 import { createAuth, hashPassword, verifyPassword, parseCookies, COOKIE, randomToken, sha256 } from './auth.js';
 import { Hub } from './hub.js';
+import { Jobs } from './jobs.js';
 import { composeUpdate, dockerAvailable } from './docker.js';
 import { createUpdates, semverLess } from './updates.js';
 
@@ -25,6 +26,9 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 const db = openDb(DATA_DIR);
 const auth = createAuth(db);
 const hub = new Hub(db, log);
+const jobs = new Jobs({ db, hub, log });
+hub.jobs = jobs;
+jobs.onChange(() => hub.broadcast({ t: 'jobs' }));
 
 // ---------- first-run defaults (env only seeds values that are not set yet) ----------
 const seed = (key, env) => { if (process.env[env] && db.get(key) === null) db.set(key, process.env[env]); };
@@ -409,6 +413,10 @@ const updates = createUpdates(db, log);
 // Claude Code updates run here, not in the browser's request: an npm install can take longer than
 // the reverse proxy keeps a request open. The UI starts them and watches `claude.job` in /updates.
 const claudeJobs = new Map(); // nodeId -> { state: running|done|failed, startedAt, endedAt, version, error }
+// jobs (submitted from sessions with `fleet job submit`; see jobs.js)
+api.get('/jobs', (req, res) => res.json({ jobs: jobs.list(200), nodes: jobs.nodes() }));
+api.post('/jobs/:id/cancel', wrap(async (req, res) => res.json(await jobs.cancel(req.params.id, 'web UI'))));
+
 api.post('/claude/update', wrap(async (req, res) => {
   const ids = Array.isArray(req.body?.nodes) ? req.body.nodes.map(String) : [];
   const started = [];

@@ -46,6 +46,7 @@ export function connect() {
       case 'term_data': channels.get(msg.ch)?.onData(msg.d); break;
       case 'term_exit': channels.get(msg.ch)?.onExit(msg); break;
       case 'event': emit('event', msg); break;
+      case 'jobs': emit('jobs'); break;
     }
   };
   ws.onclose = (ev) => {

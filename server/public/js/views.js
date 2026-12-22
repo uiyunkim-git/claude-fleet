@@ -317,6 +317,71 @@ export function sessions() {
   return { el, update };
 }
 
+// ---------- jobs ----------
+// Workloads submitted from sessions (`fleet job submit`) and run on another node's GPUs.
+const JOB_STATE = {
+  queued: ['', 'Queued', ''], starting: ['info', 'Starting', 'warn'], running: ['accent', 'Running', 'working'],
+  cancelling: ['warn', 'Cancelling', 'warn'], done: ['ok', 'Done', 'ok'], failed: ['err', 'Failed', 'err'], cancelled: ['', 'Cancelled', ''],
+};
+const JOB_PHASE = { transfer: 'Transferring', run: 'Training', collect: 'Collecting results', cleanup: 'Cleaning up' };
+const jobActive = (j) => !['done', 'failed', 'cancelled'].includes(j.state);
+
+function jobRow(j) {
+  const [badge, label, dot] = JOB_STATE[j.state] || ['', j.state, ''];
+  const where = j.node ? `${j.node.name} · GPU ${(j.gpus || []).join(', ') || 'none'}` : `waiting for ${j.want.gpus} GPU × ${j.want.vram_gb} GB${j.want.node ? ` on ${j.want.node}` : ''}`;
+  const when = j.ended ? `ended ${ago(j.ended)} · took ${duration(Math.round((j.ended - (j.started || j.submitted)) / 1000))}`
+    : j.started ? `started ${ago(j.started)}` : `submitted ${ago(j.submitted)}`;
+  const progress = [j.state === 'running' && j.phase ? JOB_PHASE[j.phase] || j.phase : '', j.step != null ? `step ${j.step}` : '', j.loss != null ? `loss ${Number(j.loss).toPrecision(4)}` : ''].filter(Boolean).join(' · ');
+  const cancel = jobActive(j) && j.state !== 'cancelling' && h('button.btn.sm.ghost', { onclick: async (e) => {
+    if (!await confirmDialog({ title: `Cancel ${j.name}?`, text: j.state === 'queued' ? 'It hasn\u2019t started; it is removed from the queue.' : 'The job is stopped. Its runner gets up to 2 minutes to remove what it put on the node.', confirm: 'Cancel job', danger: true })) return;
+    await busy(e.target.closest('button'), () => api(`/jobs/${j.id}/cancel`, { method: 'POST' }), 'Cancelling').catch(() => {});
+  } }, 'Cancel');
+  return h('div.list-item', { style: { alignItems: 'flex-start' } },
+    h('span.dot', { class: dot, style: { marginTop: '6px' } }),
+    h('div.main-col',
+      h('div.title', h('span.ellipsis', j.name), h('code.faint.small.nowrap', j.id)),
+      h('div.sub', { style: { overflowWrap: 'anywhere' } }, where, ' · ', when),
+      progress && h('div.sub', progress),
+      j.verify && h('div.sub', { style: { overflowWrap: 'anywhere' } }, 'Cleanup check: ', j.verify),
+      j.error && h('div.sub', { style: { color: 'var(--err)', overflowWrap: 'anywhere' } }, j.error),
+      h('div.faint.small', `by ${j.submittedBy || '?'}`)),
+    h('div.actions', { style: { flexDirection: 'column', alignItems: 'flex-end', gap: '6px' } },
+      h('span.badge', { class: badge }, label), cancel));
+}
+
+export function jobs() {
+  let data = null, err = null;
+  const freeEl = h('div');
+  const listEl = h('div.list');
+  const el = page(
+    pageHead('Jobs', 'Work sent to another node\u2019s GPUs from a session with fleet job submit. The job runs in a container on that node\u2019s Docker, keeps no logs there, and brings its results back.'),
+    h('div.card', { style: { marginBottom: '14px' } }, h('div.card-head', h('h2', 'Free GPUs')), h('div.card-body', freeEl)),
+    h('div.card', listEl));
+  const render = () => {
+    if (err) return mount(listEl, h('div.card-body', h('p', err)));
+    if (!data) return mount(listEl, loading());
+    const gpuNodes = data.nodes.filter((n) => n.gpus.length);
+    mount(freeEl, gpuNodes.length ? h('div.list', gpuNodes.map((n) => {
+      const free = n.gpus.filter((g) => g.free).length;
+      const held = n.gpus.filter((g) => g.job).length;
+      const kinds = [...new Set(n.gpus.map((g) => `${g.name.replace(/^NVIDIA /, '')} ${Math.round(g.memTotal / 1e9)} GB`))].join(', ');
+      return h('div.row', { style: { padding: '6px 0', borderBottom: '1px solid var(--border)', gap: '10px' } },
+        h('span.dot', { class: n.online && free ? 'ok' : '' }),
+        h('div.grow', { style: { minWidth: 0 } }, h('div', n.name), h('div.faint.small', { style: { overflowWrap: 'anywhere' } }, kinds)),
+        h('span.small.nowrap', n.online ? `${free} of ${n.gpus.length} free${held ? ` · ${held} in jobs` : ''}` : 'offline'));
+    })) : h('p.muted', 'No node reports a GPU.'));
+    const active = data.jobs.filter(jobActive), past = data.jobs.filter((j) => !jobActive(j));
+    mount(listEl, data.jobs.length ? [...active, ...past].map(jobRow)
+      : empty('cpu', 'No jobs yet', 'A session submits one with fleet job submit <spec.json>; it shows up here while it runs.'));
+  };
+  let timer = null, pending = null;
+  const load = () => api('/jobs').then((d) => { data = d; err = null; render(); }).catch((e) => { err = e.message; render(); });
+  load();
+  timer = setInterval(load, 10_000);
+  const update = (kind) => { if (kind === 'jobs' && !pending) pending = setTimeout(() => { pending = null; load(); }, 300); };
+  return { el, update, dispose: () => { clearInterval(timer); clearTimeout(pending); } };
+}
+
 // ---------- session terminal ----------
 
 export function sessionView(nodeId, name) {

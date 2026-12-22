@@ -6,6 +6,7 @@ import WebSocket from 'ws';
 import pty from 'node-pty';
 import { Sessions, TMUX } from './sessions.js';
 import { Drive } from './drive.js';
+import * as jobs from './jobs.js';
 import { collect, gpuStats, tailscaleIp } from './metrics.js';
 import { log, run, readJson, writeJsonAtomic, sleep } from './util.js';
 
@@ -257,6 +258,9 @@ const handlers = {
     if (version) writeJsonAtomic(CLAUDE_PIN, { version, at: Date.now() }, 0o644);
     return { version };
   },
+  'job.start': (p) => jobs.startJob(p).then((r) => { reportJobs(); return r; }),
+  'job.stop': (p) => jobs.stopJob(p).then((r) => { reportJobs(); return r; }),
+  'job.remove': (p) => jobs.removeJob(p),
   'node.refresh': () => refreshInfo(),
   'node.update': () => selfUpdate(),
   'claude.login.start': () => loginStart(),
@@ -267,7 +271,17 @@ const handlers = {
 // The agent can't recreate its own container from inside it (the process doing
 // the work would be killed mid-way), so a short-lived helper container runs
 // `docker compose pull && up -d` in the install dir on the host.
-async function selfUpdate() {
+// Job runners on this node, for the control plane (it decides when a job ended).
+async function reportJobs() {
+  if (!connected) return;
+  const list = await jobs.listJobs().catch(() => null);
+  if (list) send({ t: 'jobs', list });
+}
+
+async function selfUpdate({ force = false } = {}) {
+  // An update can recreate the Tailscale sidecar that job runners share the network of.
+  const busy = force ? [] : await jobs.runningJobs().catch(() => []);
+  if (busy.length) throw new Error(`job ${busy.map((j) => j.id).join(', ')} is running on this node; an update would cut it off (fleet update --force to update anyway)`);
   const base = process.env.FLEET_INSTALL_DIR;
   const image = process.env.FLEET_IMAGE;
   if (!base || !image) throw new Error('this node was installed without self-update support; re-run install.sh');
@@ -473,7 +487,8 @@ function startLocalApi() {
       let body = '';
       for await (const c of req) body += c;
       const p = body ? JSON.parse(body) : {};
-      if (req.url === '/update') return reply(200, { result: await selfUpdate() });
+      if (req.url === '/update') return reply(200, { result: await selfUpdate({ force: !!p.force }) });
+      if (req.url === '/job') return reply(200, { result: await request('fleet.job', { ...p, from: p.from || 'shell' }, 60_000) });
       if (req.url === '/server-update') return reply(200, { result: await request('fleet.serverUpdate', { from: p.from || 'shell' }) });
       if (req.url === '/session') {
         const params = { action: p.action, node: p.node || null, args: p.args || {}, from: p.from || 'shell' };
@@ -527,6 +542,7 @@ async function main() {
   }, 3000);
   setInterval(() => { sessions.reconcile().catch(() => {}); }, 15_000);
   setInterval(() => { drive.reconcile(); }, 30_000);
+  setInterval(() => { reportJobs().catch(() => {}); }, 10_000);
   setInterval(() => { sessions.scanRemoteUrls().then(() => sessions.report()).catch(() => {}); }, 10_000);
   setInterval(() => { if (connected) refreshInfo().catch(() => {}); }, 10 * 60_000);
 }

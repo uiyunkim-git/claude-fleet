@@ -32,8 +32,19 @@ const usage = `usage:
   fleet rm [<node>/]<name> [--force]    delete a session made with "fleet new", with its folder and
                                         conversation (refuses uncommitted or unpushed git work
                                         unless --force; sessions the user made are left alone)
-  fleet update                          pull the latest agent image and restart this node's agent
-                                        (every session on the node restarts and resumes)
+  fleet update [--force]                pull the latest agent image and restart this node's agent
+                                        (every session on the node restarts and resumes; refused
+                                        while a job runs here unless --force)
+  fleet nodes [--json]                  GPUs on every node: free now, busy, or held by a job
+  fleet job submit <spec.json|->        queue a job: {"name", "url", "gpus", "vram_gb", "ram_gb", "node"?}
+                                        fleet reserves free GPUs on one node and runs <url>run_job.sh
+                                        there in a runner container (env FLEET_JOB_ID, FLEET_JOB_URL,
+                                        FLEET_JOB_GPUS, FLEET_JOB_NETWORK; host Docker; no logs kept)
+  fleet job ls [--json]                 recent jobs
+  fleet job show <id>                   one job as JSON
+  fleet job cancel <id>                 stop it (the runner gets SIGTERM and 120 s to clean up)
+  fleet job report <id> [--phase transfer|run|collect|cleanup] [--step N] [--loss X]
+                        [--verify <text>] [--error <text>]   progress, shown in the web UI
   fleet server-update                   update the central control plane (web UI) to the latest image`;
 
 (async () => {
@@ -76,8 +87,41 @@ const usage = `usage:
       const r = await call('/session', { action: 'delete', node: m[1] || null, args: { name: m[2], force }, from: me || 'shell' });
       const d = r.result || {};
       console.log(`deleted ${m[1] ? `${m[1]}/` : ''}${m[2]}${d.folderDeleted ? ` with /workspace/${d.folder} and its conversation` : ` (its folder /workspace/${d.folder} was not made by it, so it was kept)`}`);
+    } else if (cmd === 'nodes') {
+      const r = (await call('/job', { action: 'nodes', from: me || 'shell' })).result;
+      if (rest.includes('--json')) return console.log(JSON.stringify(r, null, 2));
+      const gb = (b) => (b == null ? '?' : `${Math.round(b / 1e9)}G`);
+      for (const n of r) {
+        console.log(`${n.name}${n.online ? '' : ' (offline)'}  RAM free ${gb(n.ram?.free)}/${gb(n.ram?.total)}  disk free ${gb(n.disk?.free)}`);
+        for (const g of n.gpus) console.log(`  ${g.index}  ${g.name.replace(/^NVIDIA /, '')}  ${gb(g.memUsed)}/${gb(g.memTotal)}  ${g.util ?? '?'}%  ${g.job ? `job ${g.job}` : g.free ? 'free' : 'busy'}`);
+      }
+    } else if (cmd === 'job') {
+      const [sub, ...a] = rest;
+      const fmt = (j) => `${j.id}  ${j.state}${j.phase ? `/${j.phase}` : ''}  ${j.name}  ${j.node ? `${j.node.name}:${(j.gpus || []).join(',')}` : '-'}${j.step != null ? `  step ${j.step}` : ''}${j.loss != null ? `  loss ${j.loss}` : ''}${j.error ? `  error: ${j.error}` : ''}`;
+      if (sub === 'submit') {
+        if (a.length !== 1) { console.error(usage); process.exit(2); }
+        const text = a[0] === '-' ? require('node:fs').readFileSync(0, 'utf8') : require('node:fs').readFileSync(a[0], 'utf8');
+        const j = (await call('/job', { action: 'submit', spec: JSON.parse(text), from: me || 'shell' })).result;
+        console.log(j.id);
+      } else if (sub === 'ls') {
+        const r = (await call('/job', { action: 'list', from: me || 'shell' })).result;
+        if (a.includes('--json')) console.log(JSON.stringify(r, null, 2));
+        else for (const j of r) console.log(fmt(j));
+      } else if (sub === 'show' && a.length === 1) {
+        console.log(JSON.stringify((await call('/job', { action: 'show', id: a[0], from: me || 'shell' })).result, null, 2));
+      } else if (sub === 'cancel' && a.length === 1) {
+        console.log(fmt((await call('/job', { action: 'cancel', id: a[0], from: me || 'shell' })).result));
+      } else if (sub === 'report' && a.length >= 1) {
+        const report = {};
+        for (let i = 1; i < a.length; i++) {
+          const k = a[i].replace(/^--/, '');
+          if (!['phase', 'step', 'loss', 'verify', 'error'].includes(k) || a[i + 1] === undefined) throw new Error(`bad option ${a[i]}`);
+          report[k] = a[++i];
+        }
+        await call('/job', { action: 'report', id: a[0], report, from: me || 'shell' });
+      } else { console.error(usage); process.exit(2); }
     } else if (cmd === 'update') {
-      const r = await call('/update');
+      const r = await call('/update', { force: rest.includes('--force') });
       console.log(`${r.result}: the agent container restarts in a few seconds. Sessions resume with --continue.`);
     } else if (cmd === 'server-update') {
       const r = await call('/server-update', { from: me || 'shell' });

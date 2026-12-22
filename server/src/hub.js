@@ -243,6 +243,9 @@ export class Hub {
         }
         break;
       }
+      case 'jobs':
+        this.jobs?.agentJobs(conn.nodeId, msg.list);
+        break;
       case 'event':
         this.db.event(msg.level || 'info', conn.nodeId, String(msg.text || '').slice(0, 2000));
         this.broadcast({ t: 'event', nodeId: conn.nodeId, level: msg.level || 'info', text: msg.text, ts: Date.now() });
@@ -288,6 +291,21 @@ export class Hub {
         this.broadcast({ t: 'event', nodeId: node.id, level: 'info', text, ts: Date.now() });
         return result;
       }
+      case 'fleet.job': {
+        // `fleet job ...` from a session. Placing and starting happen here; the job's own server
+        // (run by the submitting session) serves the work and reports progress.
+        if (!this.jobs) throw new Error('jobs are not available');
+        const by = `${self.name}/${params.from || '?'}`;
+        switch (params.action) {
+          case 'submit': return this.jobs.submit(params.spec, by);
+          case 'list': return this.jobs.list(Number(params.limit) || 50);
+          case 'show': return this.jobs.view(this.jobs.show(params.id));
+          case 'cancel': return this.jobs.cancel(params.id, by);
+          case 'report': return this.jobs.report(params.id, params.report || {});
+          case 'nodes': return this.jobs.nodes();
+          default: throw new Error(`unknown job action ${params.action}`);
+        }
+      }
       default:
         throw new Error(`unknown method ${method}`);
     }
@@ -327,6 +345,8 @@ export class Hub {
     if (!row) throw Object.assign(new Error('no such node'), { status: 404 });
     const cur = this.updating.get(nodeId);
     if (cur && (cur.phase === 'downloading' || cur.phase === 'restarting')) return cur;
+    const busy = this.jobs?.busyOn(nodeId) || [];
+    if (busy.length) throw Object.assign(new Error(`${row.name} is running job ${busy.map((j) => j.id).join(', ')}; an update would cut it off. Cancel it or wait until it ends.`), { status: 409 });
     const info = row.info ? JSON.parse(row.info) : {};
     const u = { phase: 'downloading', startedAt: Date.now(), from: info.build || null, to: null, error: null };
     this.updating.set(nodeId, u);

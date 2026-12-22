@@ -14,13 +14,15 @@ secrets, people) live in `CLAUDE.local.md`, which is gitignored.
 | `server/src/index.js` | Express app: auth, enrollment, REST API, RPC allowlist, settings, self-update, canonical-host redirect, `/download/android` |
 | `server/src/hub.js` | WebSocket hub: agent connections, UI connections, terminal channels with flow control, requests from the `fleet` CLI, metrics history, agent update tracking |
 | `server/src/updates.js` | Update status: compares each image's `FLEET_BUILD_SHA` with the newest successful `images.yml` run on `main` (GitHub compare API) and Claude Code with npm latest. 2 min cache |
+| `server/src/jobs.js` | Jobs (`fleet job`): GPU reservation and placement, start/stop through the node's agent, state from the agent's runner list and `fleet job report`. Never sees a job's data or key |
 | `server/src/docker.js` | Docker Engine API over the socket; `composeUpdate` recreates the server from a helper container |
 | `server/src/db.js`, `auth.js` | SQLite (better-sqlite3) schema, settings, events; scrypt password, session cookies (sha256 of token stored) |
 | `server/public/` | Vanilla-JS SPA, no build step. `app.js` shell/router/drawer, `views.js` pages and dialogs, `updates.js` update UI, `resources.js` metrics UI, `terminal.js` xterm, `lib.js` `h()` DOM helper |
 | `agent/src/index.js` | Agent: enrollment, hub connection, RPC handlers, terminals (node-pty to tmux), config apply (writes `~/.fleet/env`, git config, managed `/etc/claude-code/CLAUDE.md`), self-update, local API at `~/.fleet/agent.sock` |
 | `agent/src/sessions.js` | Session lifecycle in tmux (`tmux -L fleet`), workspace folders, GitHub repo create/clone, session status from `claude agents --json`, startup-dialog guard |
-| `agent/bin/fleet` | CLI inside sessions: `new`, `start`, `stop`, `rm` (sessions on any node, via the hub's `fleet.session` request; `rm` only deletes sessions made with `fleet new`, recorded as `createdBy`), `update`, `server-update` |
+| `agent/bin/fleet` | CLI inside sessions: `new`, `start`, `stop`, `rm` (sessions on any node, via the hub's `fleet.session` request; `rm` only deletes sessions made with `fleet new`, recorded as `createdBy`), `nodes`, `job`, `update`, `server-update` |
 | `agent/bin/fleet-session` | Launches `claude --dangerously-skip-permissions --remote-control ... [--continue]` |
+| `agent/src/jobs.js` | Job runner containers (`fj-*`, label `fleet.job`) on the host's Docker: no logs, tailnet network (host or the Tailscale sidecar's), fetch and run `<url>run_job.sh`. An agent update is refused while one runs |
 | `agent/src/drive.js` | Runs and configures the node's `claude-fleet-drive` container (`docker run`/`exec`), reports its status as `info.drive` |
 | `drive/` | Drive image: `fleet-drive` (entrypoint: tailscaled + smbd, applies `/drive/conf.json`), `fleet-drive-apply` (agent hands config via stdin), `mount-linux.sh` (served as `/drive.sh`) |
 | `install.sh` | Worker installer: writes `.env` + `docker-compose.yml` into the install dir, Tailscale sidecar or host network, GPU, host Docker. Also installs the `fleet-worker` helper. Without root (docker group only) it installs into `~/claude-fleet` and skips installing Docker/NVIDIA toolkit |
