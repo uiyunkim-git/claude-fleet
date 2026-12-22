@@ -26,7 +26,7 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 const db = openDb(DATA_DIR);
 const auth = createAuth(db);
 const hub = new Hub(db, log);
-const jobs = new Jobs({ db, hub, log });
+const jobs = new Jobs({ db, hub, log, reportBase: () => (db.get('public_url') || '').replace(/\/$/, '') });
 hub.jobs = jobs;
 jobs.onChange(() => hub.broadcast({ t: 'jobs' }));
 
@@ -80,7 +80,7 @@ app.get('/healthz', (req, res) => res.json({ ok: true, version: VERSION }));
 
 // Browsers use only the canonical URL (e.g. https://agent.example.com through the
 // reverse proxy). Worker traffic is exempt so agents can keep their direct URL.
-const AGENT_PATHS = /^\/(healthz|install\.sh|drive\.sh|api\/agent\/|ws\/agent)/;
+const AGENT_PATHS = /^\/(healthz|install\.sh|drive\.sh|api\/agent\/|api\/job-report\/|ws\/agent)/;
 app.use((req, res, next) => {
   const canonical = db.get('canonical_url');
   if (!canonical || AGENT_PATHS.test(req.path)) return next();
@@ -182,6 +182,9 @@ app.post('/api/agent/enroll', (req, res) => {
 });
 
 // ----- everything below needs a signed-in admin -----
+// A job's own server reports progress here with the token `fleet job submit` returned (see jobs.js).
+app.post('/api/job-report/:id', wrap((req, res) => res.json(jobs.reportWithToken(req.params.id, req.headers.authorization, req.body))));
+
 const api = express.Router();
 api.use(requireAuth);
 

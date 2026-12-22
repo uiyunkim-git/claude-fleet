@@ -36,7 +36,10 @@ const usage = `usage:
                                         (every session on the node restarts and resumes; refused
                                         while a job runs here unless --force)
   fleet nodes [--json]                  GPUs on every node: free now, busy, or held by a job
-  fleet job submit <spec.json|->        queue a job: {"name", "url", "gpus", "vram_gb", "ram_gb", "node"?}
+  fleet job submit <spec.json|-> [--json]   queue a job: {"name", "url", "gpus", "vram_gb", "ram_gb", "node"?};
+                                        prints its id (--json: also reportUrl and reportToken, for
+                                        POST reportUrl with "Authorization: Bearer <token>" and the
+                                        same fields as fleet job report)
                                         fleet reserves free GPUs on one node and runs <url>run_job.sh
                                         there in a runner container (env FLEET_JOB_ID, FLEET_JOB_URL,
                                         FLEET_JOB_GPUS, FLEET_JOB_NETWORK; host Docker; no logs kept)
@@ -99,10 +102,12 @@ const usage = `usage:
       const [sub, ...a] = rest;
       const fmt = (j) => `${j.id}  ${j.state}${j.phase ? `/${j.phase}` : ''}  ${j.name}  ${j.node ? `${j.node.name}:${(j.gpus || []).join(',')}` : '-'}${j.step != null ? `  step ${j.step}` : ''}${j.loss != null ? `  loss ${j.loss}` : ''}${j.error ? `  error: ${j.error}` : ''}`;
       if (sub === 'submit') {
+        const asJson = a.includes('--json');
+        if (asJson) a.splice(a.indexOf('--json'), 1);
         if (a.length !== 1) { console.error(usage); process.exit(2); }
         const text = a[0] === '-' ? require('node:fs').readFileSync(0, 'utf8') : require('node:fs').readFileSync(a[0], 'utf8');
         const j = (await call('/job', { action: 'submit', spec: JSON.parse(text), from: me || 'shell' })).result;
-        console.log(j.id);
+        console.log(asJson ? JSON.stringify({ id: j.id, reportUrl: j.reportUrl, reportToken: j.reportToken }) : j.id);
       } else if (sub === 'ls') {
         const r = (await call('/job', { action: 'list', from: me || 'shell' })).result;
         if (a.includes('--json')) console.log(JSON.stringify(r, null, 2));

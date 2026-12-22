@@ -36,6 +36,9 @@ Protocol (agent ↔ hub, JSON over `/ws/agent`): `hello`, `metrics`, `sessions`,
 calls to agents go through `POST /api/nodes/:id/rpc` and must be in the server's
 RPC allowlist.
 
+Jobs report progress either with `fleet job report` or over HTTP: `POST /api/job-report/:id` with the per-job
+bearer token `fleet job submit --json` prints once (exempt from the canonical-host redirect, like agent paths).
+
 ## Conventions
 
 - No frameworks and no build step in the UI. Build DOM with `h('tag.class', attrs, ...children)`.

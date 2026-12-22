@@ -17,9 +17,11 @@ const PHASES = new Set(['transfer', 'run', 'collect', 'cleanup']);
 const FREE_VRAM = 2e9;      // a GPU using less than this...
 const FREE_UTIL = 10;       // ...and below this utilisation counts as idle
 const OFFLINE_FAIL = 10 * 60_000;
+const sha = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 
 export class Jobs {
-  constructor({ db, hub, log = console.log }) {
+  constructor({ db, hub, log = console.log, reportBase = () => '' }) {
+    this.reportBase = reportBase;
     this.db = db;
     this.hub = hub;
     this.log = log;
@@ -47,6 +49,8 @@ export class Jobs {
       );
       CREATE INDEX IF NOT EXISTS jobs_submitted ON jobs(submitted);
     `);
+    // Each job's server reports progress over HTTP with a per-job token (sha256 stored).
+    try { db.raw.exec('ALTER TABLE jobs ADD COLUMN report_token TEXT'); } catch {}
     this.get = db.raw.prepare('SELECT * FROM jobs WHERE id = ?');
     this.active = db.raw.prepare(`SELECT * FROM jobs WHERE state NOT IN ('done','failed','cancelled') ORDER BY submitted`);
     this.offlineSince = new Map();
@@ -105,15 +109,26 @@ export class Jobs {
       if (!n) throw new Error(`unknown node "${s.node}"`);
     }
     const id = crypto.randomBytes(4).toString('hex');
+    const token = crypto.randomBytes(24).toString('base64url');
     const name = String(s.name || 'job').slice(0, 80);
     const clean = { name, url: url.endsWith('/') ? url : `${url}/`, gpus, vram_gb: vram, ram_gb: ram, node: s.node ? String(s.node) : null };
     const now = Date.now();
-    this.db.raw.prepare(`INSERT INTO jobs (id, name, spec, state, submitted_by, submitted, updated) VALUES (?, ?, ?, 'queued', ?, ?, ?)`)
-      .run(id, name, JSON.stringify(clean), by || null, now, now);
+    this.db.raw.prepare(`INSERT INTO jobs (id, name, spec, state, submitted_by, submitted, updated, report_token) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)`)
+      .run(id, name, JSON.stringify(clean), by || null, now, now, sha(token));
     this.db.event('info', null, `job ${id} (${name}) submitted by ${by || '?'}: ${gpus} GPU × ${vram} GB${s.node ? ` on ${s.node}` : ''}`);
     this._changed();
     this.tick().catch((e) => this.log('jobs tick', e));
-    return this.view(this.get.get(id));
+    // The token is shown once, here: the job's server uses it with reportUrl instead of the CLI.
+    return { ...this.view(this.get.get(id)), reportUrl: `${this.reportBase()}/api/job-report/${id}`, reportToken: token };
+  }
+
+  // POST /api/job-report/:id with "Authorization: Bearer <reportToken>".
+  reportWithToken(id, header, body) {
+    const r = this.get.get(String(id));
+    const m = /^Bearer\s+(\S+)$/.exec(header || '');
+    const a = Buffer.from(r?.report_token || ''), b = Buffer.from(m ? sha(m[1]) : '');
+    if (!r || !m || a.length !== b.length || !crypto.timingSafeEqual(a, b)) throw Object.assign(new Error('unknown job or wrong token'), { status: 401 });
+    return this.report(r.id, body || {});
   }
 
   report(id, p) {
