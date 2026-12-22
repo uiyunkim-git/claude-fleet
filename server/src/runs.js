@@ -39,6 +39,8 @@ function safeRel(p) {
 const httpErr = (status, msg) => Object.assign(new Error(msg), { status });
 
 export class Runs {
+  // URLs handed out are paths: agents and the CLI put their own server address (FLEET_SERVER, the
+  // tailnet one) in front, so big transfers never go through the web proxy.
   constructor({ db, root, publicUrl, onChange = () => {}, log = console.log }) {
     this.db = db;
     this.root = root;
@@ -79,7 +81,7 @@ export class Runs {
     this.db.raw.prepare('INSERT INTO packages (id, name, created, created_by, state, upload_token) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, slug(name, 'job'), Date.now(), by || null, 'uploading', sha(token));
     fs.mkdirSync(path.join(this.root, 'packages', id), { recursive: true });
-    return { id, uploadUrl: `${this.publicUrl()}/api/package/${id}/image`, uploadToken: token };
+    return { id, uploadUrl: `/api/package/${id}/image`, uploadToken: token };
   }
 
   packageFinish(id, { key, meta }) {
@@ -115,14 +117,14 @@ export class Runs {
     this.db.raw.prepare('UPDATE jobs SET project = ?, run_dir = ?, run_token = ?, package_id = ?, key_served = 0 WHERE id = ?')
       .run(project, dir, sha(token), spec.package, job.id);
     this.writeRunJson(job.id, { spec, config: spec.config || {} });
-    return { token, url: `${this.publicUrl()}/api/run/${job.id}/` };
+    return { token, url: `/api/run/${job.id}/` };
   }
 
   // A fresh token for a run that starts again (a queued run is only told its token when it starts).
   newToken(id) {
     const token = crypto.randomBytes(24).toString('base64url');
     this.db.raw.prepare('UPDATE jobs SET run_token = ? WHERE id = ?').run(sha(token), id);
-    return { token, url: `${this.publicUrl()}/api/run/${id}/` };
+    return { token, url: `/api/run/${id}/` };
   }
 
   row(id) {
@@ -412,7 +414,7 @@ export class Runs {
     const token = crypto.randomBytes(24).toString('base64url');
     this.readTokens.set(sha(token), { id: String(id), expires: Date.now() + 6 * 3600_000 });
     for (const [k, v] of this.readTokens) if (v.expires < Date.now()) this.readTokens.delete(k);
-    return { base: `${this.publicUrl()}/api/run-files/${id}/`, token };
+    return { base: `/api/run-files/${id}/`, token };
   }
 
   uploadPath(run, kind, p) {

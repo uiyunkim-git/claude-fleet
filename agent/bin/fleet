@@ -60,6 +60,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const { spawnSync, spawn } = require('node:child_process');
 const SDK = '/opt/fleet/sdk';
+// Paths from the server get this node's server address (the tailnet one) in front.
+const srv = (u) => (/^https?:/.test(u) ? u : (process.env.FLEET_SERVER || 'http://127.0.0.1:7800').replace(/\/$/, '') + u);
 
 const sh = (cmd, args, opts = {}) => {
   const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts });
@@ -143,7 +145,7 @@ async function pack(a) {
     made.push(out);
     const p = await job('pack-begin', { name });
     console.error(`uploading package ${p.id}…`);
-    const size = await bash('docker save "$1" | zstd -T0 -3 -q | curl -fsS -T - -H "Authorization: Bearer $2" "$3" >/dev/null; echo ok', [out, p.uploadToken, p.uploadUrl]);
+    const size = await bash('docker save "$1" | zstd -T0 -3 -q | curl -fsS -T - -H "Authorization: Bearer $2" "$3" >/dev/null; echo ok', [out, p.uploadToken, srv(p.uploadUrl)]);
     if (size !== 'ok') throw new Error('upload failed');
     const r = await job('pack-finish', { id: p.id, key, meta: { imageId: sh('docker', ['image', 'inspect', '-f', '{{.Id}}', out]).trim(), source: o.vals.image || path.resolve(o.pos[0]), entrypoint: cfg.Entrypoint, cmd: cfg.Cmd, secret: !!key, by: me } });
     console.log(`${r.id}  ${r.name}  ${gb(r.size)}${key ? '  (private inputs encrypted)' : ''}`);
@@ -180,7 +182,7 @@ async function fetchCmd(a) {
   const [id, want] = o.pos;
   if (!id) throw new Error('usage: fleet job fetch <run> [<artifact path or prefix>] [--out <dir>]');
   const t = await job('fetch', { id });
-  const get = (rel) => fetch(t.base + rel, { headers: { authorization: `Bearer ${t.token}` } });
+  const get = (rel) => fetch(srv(t.base) + rel, { headers: { authorization: `Bearer ${t.token}` } });
   const list = await (await get('list')).json();
   const files = list.artifacts.filter((f) => !f.uploading && (!want || f.path === want || f.path.startsWith(want.replace(/\/?$/, '/'))));
   if (!files.length) throw new Error(want ? `no artifact ${want} in run ${id} (have: ${list.artifacts.map((f) => f.path).slice(0, 20).join(', ') || 'none'})` : `run ${id} has no artifacts yet`);
@@ -191,7 +193,7 @@ async function fetchCmd(a) {
     let have = 0; try { have = fs.statSync(dest).size; } catch {}
     if (have === f.size) { console.log(`have  ${f.path}`); continue; }
     // curl resumes an interrupted download (-C -).
-    const r = spawnSync('curl', ['-fsS', '-C', '-', '--retry', '10', '--retry-all-errors', '-H', `Authorization: Bearer ${t.token}`, '-o', dest, `${t.base}artifacts/${f.path.split('/').map(encodeURIComponent).join('/')}`], { stdio: 'inherit' });
+    const r = spawnSync('curl', ['-fsS', '-C', '-', '--retry', '10', '--retry-all-errors', '-H', `Authorization: Bearer ${t.token}`, '-o', dest, `${srv(t.base)}artifacts/${f.path.split('/').map(encodeURIComponent).join('/')}`], { stdio: 'inherit' });
     if (r.status !== 0) throw new Error(`download of ${f.path} failed`);
     console.log(`got   ${f.path}  ${gb(f.size)}`);
   }
@@ -203,7 +205,7 @@ async function logsCmd(a) {
   const id = a.find((x) => !x.startsWith('-'));
   if (!id) throw new Error('usage: fleet job logs <run> [-f]');
   const t = await job('fetch', { id });
-  const get = (q) => fetch(`${t.base}log${q}`, { headers: { authorization: `Bearer ${t.token}` } }).then((r) => r.json());
+  const get = (q) => fetch(`${srv(t.base)}log${q}`, { headers: { authorization: `Bearer ${t.token}` } }).then((r) => r.json());
   let r = await get('');
   process.stdout.write(r.text);
   let next = r.next;

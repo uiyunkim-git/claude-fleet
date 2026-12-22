@@ -19,6 +19,8 @@ async function network() {
 
 export async function startJob({ id, gpus, run }) {
   if (!/^[0-9a-f]{8}$/.test(String(id))) throw new Error('bad job id');
+  // The server hands out a path; this node reaches the server at FLEET_SERVER (its tailnet address).
+  if (run && /^\/api\/run\/[0-9a-f]+\/$/.test(String(run.url))) run = { ...run, url: (process.env.FLEET_SERVER || '').replace(/\/$/, '') + run.url };
   if (!run || !/^https?:\/\/[^\s'"]+\/$/.test(String(run.url)) || !run.token) throw new Error('bad run');
   const gpuList = (gpus || []).map(Number).filter(Number.isInteger).join(',');
   const image = (await run_('docker', ['inspect', '-f', '{{.Image}}', SELF])).stdout.trim();
