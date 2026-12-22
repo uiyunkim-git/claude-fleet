@@ -296,7 +296,11 @@ export class Runs {
       const pkg = this.db.raw.prepare('SELECT p.meta FROM packages p JOIN jobs j ON j.package_id = p.id WHERE j.id = ?').get(req.run.id);
       let imageId = null;
       try { imageId = JSON.parse(pkg?.meta || '{}').imageId || null; } catch {}
-      res.json({ ...this.runJson(req.run.id), imageId });
+      // Only what the runner and the job use: no name, project, package or node name, since anyone
+      // who can read the token on the node (docker inspect) can call this.
+      const j = this.runJson(req.run.id), sp = j.spec || {};
+      const spec = Object.fromEntries(['ram_gb', 'tmpfs_gb', 'shm_gb', 'env', 'args', 'watch'].map((k) => [k, sp[k] ?? null]));
+      res.json({ spec, config: { ...(sp.config || {}), ...(j.config || {}) }, imageId });
     }));
     r.post('/run/:id/config', auth, express.json({ limit: '1mb' }), w((req, res) => {
       const cur = this.runJson(req.run.id);
