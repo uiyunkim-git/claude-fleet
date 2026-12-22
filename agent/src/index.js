@@ -543,6 +543,9 @@ async function main() {
   setInterval(() => { sessions.reconcile().catch(() => {}); }, 15_000);
   setInterval(() => { drive.reconcile(); }, 30_000);
   setInterval(() => { reportJobs().catch(() => {}); }, 10_000);
+  const sweep = () => jobs.sweep().then((r) => { if (r.containers || r.images) log(`removed leftovers of interrupted runs: containers=${r.containers} images=${r.images}`); }).catch(() => {});
+  sweep();
+  setInterval(sweep, 10 * 60_000);
   setInterval(() => { sessions.scanRemoteUrls().then(() => sessions.report()).catch(() => {}); }, 10_000);
   setInterval(() => { if (connected) refreshInfo().catch(() => {}); }, 10 * 60_000);
 }

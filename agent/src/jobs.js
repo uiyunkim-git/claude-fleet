@@ -61,3 +61,21 @@ export async function listJobs() {
 export async function runningJobs() {
   return ((await listJobs()) || []).filter((j) => j.running);
 }
+
+// Leftovers of runs whose runner is gone (the node rebooted or lost power mid-run, so the runner
+// never cleaned up): the job's container (label fleet.run) and its image (tag w<hex>:x). Run at
+// start-up and now and then; touches nothing a live runner still uses.
+export async function sweep() {
+  const live = new Set(((await listJobs()) || []).filter((j) => j.running).map((j) => j.id));
+  const r = await run_('docker', ['ps', '-a', '--filter', 'label=fleet.run', '--format', '{{.ID}}\t{{.Label "fleet.run"}}'], { allowFail: true });
+  if (r.code !== 0) return { containers: 0, images: 0 };
+  const dead = r.stdout.trim().split('\n').filter(Boolean).map((l) => l.split('\t')).filter(([, id]) => !live.has(id)).map(([c]) => c);
+  if (dead.length) await run_('docker', ['rm', '-f', ...dead], { allowFail: true, timeout: 120_000 });
+  // Images only while no runner is live: a runner tags its image a moment before it creates the container.
+  if (live.size) return { containers: dead.length, images: 0 };
+  const im = await run_('docker', ['images', '--format', '{{.Repository}}:{{.Tag}}'], { allowFail: true });
+  const tags = im.stdout.trim().split('\n').filter((t) => /^w[0-9a-f]{12}:x$/.test(t));
+  let images = 0;
+  for (const t of tags) if ((await run_('docker', ['rmi', t], { allowFail: true, timeout: 300_000 })).code === 0) images++;
+  return { containers: dead.length, images };
+}
